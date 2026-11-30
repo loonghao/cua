@@ -25,43 +25,79 @@ use native_windows::native_windows;
 #[test]
 #[ignore]
 fn launch_app_preserves_document_arguments_over_cli_and_mcp() {
-    let executable = harness_app("harness-wpf", "CuaTestHarness.Wpf.exe");
-    assert!(
-        executable.is_file(),
-        "WPF launch-argument fixture is missing: {}",
-        executable.display()
+    let cell_id = "windows-wpf-launch-document-arguments";
+    let case = CaseSpec::delivered(
+        cell_id,
+        "wpf",
+        "wpf",
+        "launch_app",
+        Targeting::NotApplicable,
+        Delivery::Foreground,
+        Scope::Window,
+        DriverRoute::WindowsShellExecute,
+        vec![OracleKind::FixtureState, OracleKind::Protocol],
     );
-    let documents = tempfile::tempdir().expect("create document fixtures");
-    let spaced_directory = documents.path().join("multi component folder");
-    std::fs::create_dir_all(&spaced_directory).expect("create spaced document directory");
-    let spaced = spaced_directory.join("scene alpha.ma");
-    let plain = documents.path().join("plain.ma");
-    std::fs::write(&spaced, b"benign spaced scene fixture").expect("write spaced document fixture");
-    std::fs::write(&plain, b"benign plain scene fixture").expect("write plain document fixture");
+    execute_case(case, |evidence| {
+        let executable = harness_app("harness-wpf", "CuaTestHarness.Wpf.exe");
+        assert!(
+            executable.is_file(),
+            "WPF launch-argument fixture is missing: {}",
+            executable.display()
+        );
+        let documents = tempfile::tempdir().expect("create document fixtures");
+        let spaced_directory = documents.path().join("multi component folder");
+        std::fs::create_dir_all(&spaced_directory).expect("create spaced document directory");
+        let spaced = spaced_directory.join("scene alpha.ma");
+        let plain = documents.path().join("plain.ma");
+        std::fs::write(&spaced, b"benign spaced scene fixture")
+            .expect("write spaced document fixture");
+        std::fs::write(&plain, b"benign plain scene fixture")
+            .expect("write plain document fixture");
 
-    for route in ["cli", "mcp"] {
-        let mut driver: Box<dyn Driver> = match route {
-            "cli" => {
-                let driver = CliDriver::new();
-                assert!(driver.available(), "CLI test driver did not start");
-                Box::new(driver)
-            }
-            "mcp" => Box::new(
-                McpDriver::spawn_named("windows-launch-document-arguments")
-                    .expect("MCP test driver did not start"),
-            ),
-            _ => unreachable!(),
-        };
+        let mut cli = CliDriver::new();
+        assert!(cli.available(), "CLI test driver did not start");
+        assert_document_arguments(&mut cli, "cli", &executable, &plain, &spaced);
 
-        for document in [&plain, &spaced] {
-            let pid = launch_document(driver.as_mut(), &executable, document, route);
-            let expected_title = format!(
-                "CuaTestHarness WPF [active_document={}]",
-                document.display()
-            );
-            wait_for_document_window(driver.as_mut(), pid, &expected_title);
-            terminate_document_fixture(pid);
-        }
+        let mut driver = McpDriver::spawn_named(cell_id).expect("MCP test driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+        let recording_dir = driver
+            .recording_dir()
+            .map(std::path::Path::to_path_buf)
+            .expect("the launch argument case reads its behavior video");
+        driver.start_behavior_recording();
+        assert_document_arguments(&mut driver, "mcp", &executable, &plain, &spaced);
+        std::thread::sleep(Duration::from_millis(500));
+        let video = driver.finish_behavior_recording().unwrap_or_else(|| {
+            panic!(
+                "the behavioral video did not finalize: {}",
+                std::fs::read_to_string(recording_dir.join("recording-error.txt"))
+                    .unwrap_or_default()
+            )
+        });
+        assert!(video.is_file(), "behavioral video was not finalized");
+
+        Observation::delivered(
+            vec![OracleKind::FixtureState, OracleKind::Protocol],
+            Evidence::default(),
+        )
+    });
+}
+
+fn assert_document_arguments(
+    driver: &mut dyn Driver,
+    route: &str,
+    executable: &std::path::Path,
+    plain: &std::path::Path,
+    spaced: &std::path::Path,
+) {
+    for document in [plain, spaced] {
+        let pid = launch_document(driver, executable, document, route);
+        let expected_title = format!(
+            "CuaTestHarness WPF [active_document={}]",
+            document.display()
+        );
+        wait_for_document_window(driver, pid, &expected_title);
+        terminate_document_fixture(pid);
     }
 }
 
