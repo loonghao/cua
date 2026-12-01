@@ -160,6 +160,29 @@ pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result
     Ok(line)
 }
 
+/// Quote typed launch arguments before joining them into a Windows command
+/// line. Reusing the browser serializer keeps splitting and escaping rules in
+/// one place.
+pub(crate) fn quote_windows_arguments(args: &[String]) -> Result<String, String> {
+    let mut line = String::new();
+    for (index, arg) in args.iter().enumerate() {
+        let units = arg.encode_utf16().collect::<Vec<_>>();
+        if units.contains(&0) {
+            return Err("a launch argument contains a NUL character".to_owned());
+        }
+        if index != 0 {
+            line.push(' ');
+        }
+        let mut quoted = Vec::with_capacity(units.len() + 2);
+        append_quoted_argument(&mut quoted, &units);
+        line.push_str(
+            &String::from_utf16(&quoted)
+                .expect("UTF-16 encoded from a Rust string remains valid UTF-16"),
+        );
+    }
+    Ok(line)
+}
+
 fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
     let needs_quotes = arg.is_empty()
         || arg
@@ -506,10 +529,27 @@ mod tests {
     }
 
     #[test]
+    fn launch_arguments_keep_typed_boundaries() {
+        let args = vec![
+            "--file".to_owned(),
+            r"C:\multi component folder\scene alpha.ma".to_owned(),
+            r"C:\plain\scene.ma".to_owned(),
+            r#"quote"inside"#.to_owned(),
+            r"trailing\".to_owned(),
+            String::new(),
+        ];
+        let quoted = quote_windows_arguments(&args).expect("quotable launch arguments");
+        let line = format!(r#""C:\Program Files\Fixture\fixture.exe" {quoted}"#);
+
+        assert_eq!(parse_arguments(&line), args);
+    }
+
+    #[test]
     fn command_line_rejects_unquotable_input() {
         assert!(command_line(r#"C:\bad"name.exe"#, &[]).is_err());
         assert!(command_line("", &[]).is_err());
         let nul = vec![wide("a\0b")];
         assert!(windows_command_line(&wide(r"C:\b.exe"), &nul).is_err());
+        assert!(quote_windows_arguments(&["a\0b".to_owned()]).is_err());
     }
 }

@@ -282,10 +282,14 @@ class WorkflowWiringTests(unittest.TestCase):
             self.assertEqual(on["push"], {"branches": ["main"]})
             self.assertIn("workflow_dispatch", on)
 
-    def test_sdk_and_swift_workflows_keep_only_pr_push_and_manual_triggers(self):
+    def test_sdk_and_swift_workflows_keep_supported_triggers(self):
         for workflow in (*LANE_WORKFLOWS.values(), "ci-cua-sdk.yml"):
             on = yaml.safe_load((WORKFLOWS / workflow).read_text())[True]
-            self.assertEqual(set(on), {"pull_request", "push", "workflow_dispatch"}, workflow)
+            self.assertEqual(
+                set(on),
+                {"pull_request", "merge_group", "push", "workflow_dispatch"},
+                workflow,
+            )
 
     @staticmethod
     def evaluate(condition, **context):
