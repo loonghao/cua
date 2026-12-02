@@ -32,9 +32,9 @@ use super::platform::{
 use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool,
-    BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool,
-    GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserActivateTabTool, BrowserClickTool, BrowserDialogTool,
+    BrowserMotionPolicyTool, BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool,
+    BrowserTypeTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
@@ -119,6 +119,9 @@ pub(super) struct FixtureState {
     /// Accumulated main-frame box shift from such scrolls.
     box_shift_y: f64,
     tab_visible: bool,
+    activate_fails: bool,
+    activation_stays_hidden: bool,
+    activation_changes_document: bool,
     select_outcome: Value,
     /// Extra page targets Chromium reports but cannot map to any browser
     /// window (`Browser.getWindowForTarget` → `-32000 Browser window not
@@ -214,6 +217,9 @@ impl Default for FixtureState {
             scroll_into_view_shifts: None,
             box_shift_y: 0.0,
             tab_visible: true,
+            activate_fails: false,
+            activation_stays_hidden: false,
+            activation_changes_document: false,
             select_outcome: Value::Null,
             dom_click_changes_readback: true,
             dom_click_page_mutations: 0,
@@ -779,6 +785,20 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     (None, Some(backend)) => MockReply::ok(json!({ "backendNodeId": backend })),
                     (None, None) => MockReply::err(-32000, "No node found at given location"),
                 }
+            }
+            "Target.activateTarget" => {
+                if st.activate_fails {
+                    MockReply::err(-32000, "fixture activation reply lost")
+                } else {
+                    st.tab_visible = !st.activation_stays_hidden;
+                    if st.activation_changes_document {
+                        st.main_loader = "changed-during-activation".into();
+                    }
+                    MockReply::ok(json!({}))
+                }
+            }
+            "Page.createIsolatedWorld" if is_tab => {
+                MockReply::ok(json!({"executionContextId": 42}))
             }
             "Runtime.evaluate"
                 if call.params["expression"] == "document.visibilityState === 'visible'" =>
@@ -3136,6 +3156,83 @@ async fn navigation_targets_an_inactive_tab_without_activating_it() {
     );
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn activate_tab_requires_exact_target_and_verified_visibility() {
+    let f = fixture_with(|st| st.tab_visible = false).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id": target, "tab_id": tab, "snapshot_id":snap["snapshot"]["id"], "session": SESSION}))
+        .await;
+    let receipt = structured(&result);
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    assert_eq!(receipt["visibility_state"], "visible");
+    assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
+    assert_eq!(recorded_calls(&f, "Page.createIsolatedWorld").len(), 1);
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_stale_tab_before_dispatch() {
+    let f = fixture().await;
+    let (target, _) = bind(&f).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id": target, "tab_id": "unknown-tab", "snapshot_id":"p1", "session": SESSION}))
+        .await;
+    assert_ne!(structured(&result)["status"], "ok");
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_stale_document_before_dispatch() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    f.state.lock().unwrap().main_loader = "different-loader".into();
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn activate_tab_never_claims_success_or_retries_after_unverified_dispatch() {
+    for fails in [true, false] {
+        let f = fixture_with(|st| {
+            st.activate_fails = fails;
+            st.activation_stays_hidden = !fails;
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let snap = semantic_snapshot(&f, &target, &tab).await;
+        let result = BrowserActivateTabTool::new(f.engine.clone())
+            .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let receipt = structured(&result);
+        assert_eq!(receipt["error_code"], "tab_activation_unverified");
+        assert_eq!(receipt["blind_retry"], false);
+        assert_eq!(receipt["fresh_observation_required"], true);
+        assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_document_changed_during_dispatch() {
+    let f = fixture_with(|st| st.activation_changes_document = true).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        structured(&result)["error_code"],
+        "tab_activation_unverified"
+    );
+    assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
 }
 
 #[tokio::test]
