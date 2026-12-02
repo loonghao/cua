@@ -1221,7 +1221,7 @@ impl BrowserActivateTabTool {
                     .into(),
                 input_schema: json!({"type":"object", "properties":{
                     "target_id":schema_target_id(), "tab_id":schema_tab_id(),
-                    "snapshot_id":{"type":"string"}, "session":schema_session()}, "required":["target_id","tab_id","snapshot_id"],
+                    "snapshot_id":{"type":"string", "description":"Latest same-session snapshot ID for this exact tab; activation invalidates its references."}, "session":schema_session()}, "required":["target_id","tab_id","snapshot_id"],
                     "additionalProperties":false}),
                 read_only: false,
                 destructive: false,
@@ -4167,6 +4167,12 @@ mod tests {
         assert_eq!(
             dialog.def().input_schema["properties"]["delivery_mode"]["default"],
             "background"
+        );
+        let activation = BrowserActivateTabTool::new(e.clone());
+        assert!(
+            activation.def().input_schema["properties"]["snapshot_id"]["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty())
         );
 
         for (def, name) in [
