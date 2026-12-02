@@ -1106,6 +1106,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "get_browser_state" => &["browser.state"],
         "browser_prepare" => &["browser.prepare"],
         "browser_navigate" => &["browser.navigate"],
+        "browser_activate_tab" => &["browser.activate"],
         "browser_motion_policy" => &["browser.motion.policy"],
         "browser_click" => &["browser.input.click"],
         "browser_type" => &["browser.input.type"],
