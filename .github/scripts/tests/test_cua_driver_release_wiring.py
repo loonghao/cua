@@ -1154,7 +1154,8 @@ fi
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
-        self.assertEqual(len(expected["baseTools"]), 62)
+        self.assertEqual(len(expected["baseTools"]), 63)
+        self.assertIn("browser_activate_tab", expected["baseTools"])
         self.assertEqual(
             expected["outputSchemaCountByPlatform"],
             {"darwin": 34, "linux": 38, "win32": 34},
