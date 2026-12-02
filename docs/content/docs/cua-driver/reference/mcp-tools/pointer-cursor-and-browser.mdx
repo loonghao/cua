@@ -29,6 +29,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`get_browser_state`](#get_browser_state) | Read-only browser inspection. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | [`browser_navigate`](#browser_navigate) | Navigate one tab of an exactly-bound browser target to a new URL (http/https/about only). | macOS, Linux, Windows |
+| [`browser_activate_tab`](#browser_activate_tab) | Activate and verify one exact bound browser tab without navigation. | macOS, Linux, Windows |
 | [`browser_motion_policy`](#browser_motion_policy) | Apply or clear the standard prefers-reduced-motion media emulation for one exactly-bound driver-owned browser tab. | macOS, Linux, Windows |
 | [`browser_click`](#browser_click) | Click a page element (by ref) or viewport coordinates in an exactly-bound tab. | macOS, Linux, Windows |
 | [`browser_type`](#browser_type) | Type text into an exactly-bound tab via the Input domain. | macOS, Linux, Windows |
@@ -578,6 +579,25 @@ Effect: mutating. Platforms: macOS, Linux, Windows.
 
 ```json
 {"target_id":"<target_id>","tab_id":"<tab_id>","url":"<url>"}
+```
+
+### `browser_activate_tab`
+
+Activate and verify one exact bound browser tab without navigation.
+
+Effect: mutating. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="browser_activate_tab--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session. |
+| <span id="browser_activate_tab--snapshot_id"></span>`snapshot_id` | `string` | required | Latest same-session snapshot ID for this exact tab; activation invalidates its references. |
+| <span id="browser_activate_tab--tab_id"></span>`tab_id` | `string` | required | Opaque tab id from get_browser_state (session-scoped). |
+| <span id="browser_activate_tab--target_id"></span>`target_id` | `string` | required | Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id). |
+
+**Example arguments**
+
+```json
+{"target_id":"<target_id>","tab_id":"<tab_id>","snapshot_id":"<snapshot_id>"}
 ```
 
 ### `browser_motion_policy`

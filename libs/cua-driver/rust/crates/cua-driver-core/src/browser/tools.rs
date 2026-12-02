@@ -45,6 +45,7 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
     registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
     registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
+    registry.register(Box::new(BrowserActivateTabTool::new(engine.clone())));
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
@@ -1201,6 +1202,229 @@ impl Tool for BrowserMotionPolicyTool {
 /// Chromium's answer for a command on a session that no longer exists.
 fn is_session_not_found(error: &anyhow::Error) -> bool {
     error.to_string().contains("(-32001)")
+}
+
+// ── browser_activate_tab ─────────────────────────────────────────────────────
+
+/// Activate only a freshly revalidated, exact tab in the owning browser session.
+pub struct BrowserActivateTabTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserActivateTabTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        Self {
+            def: ToolDef {
+                name: "browser_activate_tab".into(),
+                description: "Activate and verify one exact bound browser tab without navigation."
+                    .into(),
+                input_schema: json!({"type":"object", "properties":{
+                    "target_id":schema_target_id(), "tab_id":schema_tab_id(),
+                    "snapshot_id":{"type":"string", "description":"Latest same-session snapshot ID for this exact tab; activation invalidates its references."}, "session":schema_session()}, "required":["target_id","tab_id","snapshot_id"],
+                    "additionalProperties":false}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
+            engine,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserActivateTabTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
+        if adapter_id == "browser_bound_input" {
+            browser_protected_resource_scope(&self.engine, args, "browser_activate_tab").await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
+        {
+            (Ok(target), Ok(tab)) => (target, tab),
+            (Err(error), _) | (_, Err(error)) => return error,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let snapshot = match args.require_str("snapshot_id") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let _guard = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
+            .await
+        {
+            Ok(value) => value,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let snapshot_number = snapshot
+            .strip_prefix('p')
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok());
+        let identity = snapshot_number
+            .and_then(|number| validated.tab.snapshots.get(&number))
+            .filter(|snapshot| snapshot.generation == validated.record.generation)
+            .and_then(|snapshot| snapshot.semantic_root_identity.clone());
+        let Some(identity) = identity else {
+            return ToolResult::error(
+                "tab activation requires a fresh semantic snapshot with document identity",
+            );
+        };
+        let before = match validated
+            .conn
+            .call(Some(&validated.cdp_session), "Page.getFrameTree", json!({}))
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return ToolResult::error("tab activation could not revalidate the document"),
+        };
+        if before
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            != Some(identity.frame_id.as_str())
+            || before
+                .pointer("/frameTree/frame/loaderId")
+                .and_then(Value::as_str)
+                != Some(identity.loader_id.as_str())
+        {
+            return ToolResult::error("tab activation snapshot document is stale");
+        }
+        self.engine
+            .store
+            .invalidate_tab_snapshots(&session, &target_id, &tab_id);
+        let unknown = || {
+            ToolResult::error("tab activation could not be verified; take a fresh observation")
+                .with_structured(
+                    json!({"status":"error", "target_id":target_id, "tab_id":tab_id,
+                "activation_state":"unknown", "refs_invalidated":true,
+                "blind_retry":false, "fresh_observation_required":true,
+                "error_code":"tab_activation_unverified"}),
+                )
+        };
+        if validated
+            .conn
+            .call(
+                None,
+                "Target.activateTarget",
+                json!({"targetId":validated.tab.cdp_target_id}),
+            )
+            .await
+            .is_err()
+        {
+            return unknown();
+        }
+        let frame = match validated
+            .conn
+            .call(Some(&validated.cdp_session), "Page.getFrameTree", json!({}))
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return unknown(),
+        };
+        let Some(frame_id) = frame.pointer("/frameTree/frame/id").and_then(Value::as_str) else {
+            return unknown();
+        };
+        let Some(loader_id) = frame
+            .pointer("/frameTree/frame/loaderId")
+            .and_then(Value::as_str)
+        else {
+            return unknown();
+        };
+        if frame_id != identity.frame_id || loader_id != identity.loader_id {
+            return unknown();
+        }
+        let world = match validated.conn.call(Some(&validated.cdp_session), "Page.createIsolatedWorld",
+            json!({"frameId":frame_id, "worldName":"dcc-cua-activation", "grantUniveralAccess":false})).await {
+            Ok(value) => value, Err(_) => return unknown(),
+        };
+        let Some(context_id) = world["executionContextId"].as_i64() else {
+            return unknown();
+        };
+        let visible = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let value = validated.conn.call(Some(&validated.cdp_session), "Runtime.evaluate",
+                    json!({"expression":"document.visibilityState === 'visible'", "contextId":context_id, "returnByValue":true})).await?;
+                match value.pointer("/result/value").and_then(Value::as_bool) {
+                    Some(true) => return Ok::<bool, anyhow::Error>(true),
+                    Some(false) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    None => return Ok(false),
+                }
+            }
+        }).await;
+        if !matches!(visible, Ok(Ok(true))) {
+            return unknown();
+        }
+        let fresh = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return unknown(),
+        };
+        if fresh.native.pid != validated.native.pid
+            || fresh.native.window_id != validated.native.window_id
+            || fresh.tab.cdp_target_id != validated.tab.cdp_target_id
+        {
+            return unknown();
+        }
+        let after = match validated
+            .conn
+            .call(Some(&validated.cdp_session), "Page.getFrameTree", json!({}))
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return unknown(),
+        };
+        if after.pointer("/frameTree/frame/id").and_then(Value::as_str) != Some(frame_id)
+            || after
+                .pointer("/frameTree/frame/loaderId")
+                .and_then(Value::as_str)
+                != Some(loader_id)
+        {
+            return unknown();
+        }
+        ToolResult::text("Activated the exact tab; fresh observation required").with_structured(json!({
+            "status":"ok", "target_id":target_id, "tab_id":tab_id, "activated":true,
+            "visibility_state":"visible", "refs_invalidated":true, "fresh_observation_required":true
+        }))
+    }
 }
 
 // ── browser_navigate ─────────────────────────────────────────────────────────
@@ -3944,6 +4168,12 @@ mod tests {
             dialog.def().input_schema["properties"]["delivery_mode"]["default"],
             "background"
         );
+        let activation = BrowserActivateTabTool::new(e.clone());
+        assert!(
+            activation.def().input_schema["properties"]["snapshot_id"]["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty())
+        );
 
         for (def, name) in [
             (
@@ -3953,6 +4183,10 @@ mod tests {
             (
                 BrowserNavigateTool::new(e.clone()).def().clone(),
                 "browser_navigate",
+            ),
+            (
+                BrowserActivateTabTool::new(e.clone()).def().clone(),
+                "browser_activate_tab",
             ),
             (
                 BrowserMotionPolicyTool::new(e.clone()).def().clone(),
@@ -3996,6 +4230,7 @@ mod tests {
         for def in [
             BrowserPrepareTool::new(e.clone()).def().clone(),
             BrowserNavigateTool::new(e.clone()).def().clone(),
+            BrowserActivateTabTool::new(e.clone()).def().clone(),
             BrowserMotionPolicyTool::new(e.clone()).def().clone(),
             BrowserClickTool::new(e.clone()).def().clone(),
             BrowserTypeTool::new(e.clone()).def().clone(),
@@ -4022,6 +4257,7 @@ mod tests {
                 "get_browser_state",
                 "browser_prepare",
                 "browser_navigate",
+                "browser_activate_tab",
                 "browser_motion_policy",
                 "browser_click",
                 "browser_type",
