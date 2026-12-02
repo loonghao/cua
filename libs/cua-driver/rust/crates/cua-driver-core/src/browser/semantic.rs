@@ -940,6 +940,7 @@ fn ax_states(node: &Value) -> BTreeMap<String, Value> {
         "expanded",
         "focused",
         "focusable",
+        "invalid",
         "pressed",
         "required",
         "selected",
@@ -1256,6 +1257,27 @@ mod tests {
             oopif_target_id: None,
             backend_node_id,
         }
+    }
+
+    #[test]
+    fn semantic_snapshot_preserves_accessible_invalid_field_state() {
+        let doc = document_in_frame(
+            "main",
+            json!({"nodes":[
+                {"nodeId":"1", "role":{"value":"textbox"}, "name":{"value":"Site name"},
+                 "backendDOMNodeId":101, "properties":[
+                     {"name":"invalid", "value":{"type":"token", "value":"true"}},
+                     {"name":"required", "value":{"type":"boolean", "value":true}}
+                 ]}
+            ]}),
+        );
+        let page = doc.page(0, 300, None, None);
+        assert_eq!(page.selected[0].states.get("invalid"), Some(&json!("true")));
+        assert!(
+            page.outline.contains("invalid=\"true\""),
+            "{}",
+            page.outline
+        );
     }
 
     #[test]

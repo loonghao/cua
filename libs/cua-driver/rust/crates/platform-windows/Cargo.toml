@@ -58,6 +58,8 @@ windows = { version = "0.61", features = [
     # token an elevated Driver uses to run isolated browsers.
     "Win32_Security_AppLocker",
     "Win32_System_Com",
+    "Win32_System_Wmi",
+    "Win32_System_Rpc",
     # VARIANT and the UIA/MSAA methods that take or return it.
     "Win32_System_Ole",
     "Win32_System_Variant",

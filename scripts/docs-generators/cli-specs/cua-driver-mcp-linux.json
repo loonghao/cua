@@ -2699,6 +2699,40 @@
    "read_only": false
   },
   {
+   "description": "Activate and verify one exact bound browser tab without navigation.",
+   "destructive": false,
+   "idempotent": false,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
+      "type": "string"
+     },
+     "snapshot_id": {
+      "description": "Latest same-session snapshot ID for this exact tab; activation invalidates its references.",
+      "type": "string"
+     },
+     "tab_id": {
+      "description": "Opaque tab id from get_browser_state (session-scoped).",
+      "type": "string"
+     },
+     "target_id": {
+      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
+      "type": "string"
+     }
+    },
+    "required": [
+     "target_id",
+     "tab_id",
+     "snapshot_id"
+    ],
+    "type": "object"
+   },
+   "name": "browser_activate_tab",
+   "read_only": false
+  },
+  {
    "description": "Apply or clear the standard prefers-reduced-motion media emulation for one exactly-bound driver-owned browser tab. This is an explicit experimental performance/accessibility policy: it does not inject CSS, freeze timers, video, canvas, or WebGL, and refuses existing user profiles in v0.",
    "destructive": false,
    "idempotent": true,

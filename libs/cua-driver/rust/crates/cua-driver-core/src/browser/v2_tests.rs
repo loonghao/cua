@@ -31,9 +31,9 @@ use super::platform::{
 use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool,
-    BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool,
-    GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserActivateTabTool, BrowserClickTool, BrowserDialogTool,
+    BrowserMotionPolicyTool, BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool,
+    BrowserTypeTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
@@ -121,6 +121,9 @@ pub(super) struct FixtureState {
     viewport_page_x: f64,
     viewport_page_y: f64,
     tab_visible: bool,
+    activate_fails: bool,
+    activation_stays_hidden: bool,
+    activation_changes_document: bool,
     select_outcome: Value,
     /// Extra page targets Chromium reports but cannot map to any browser
     /// window (`Browser.getWindowForTarget` → `-32000 Browser window not
@@ -130,6 +133,9 @@ pub(super) struct FixtureState {
     /// browser's `Target.getTargets` order.
     sibling_tabs: Vec<Value>,
     native_peers: Option<Vec<NativeWindowInfo>>,
+    other_window_target: Option<String>,
+    window_bounds_fail: Option<i64>,
+    window_bounds_delay_ms: u64,
     /// Fail the read-only prepare probe without closing the WebSocket.
     fail_get_targets: bool,
     silent_get_targets: bool,
@@ -176,6 +182,9 @@ impl Default for FixtureState {
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
             native_peers: None,
+            other_window_target: None,
+            window_bounds_fail: None,
+            window_bounds_delay_ms: 0,
             omit_primary_target: false,
             fail_get_targets: false,
             silent_get_targets: false,
@@ -221,6 +230,9 @@ impl Default for FixtureState {
             viewport_page_x: 0.0,
             viewport_page_y: 0.0,
             tab_visible: true,
+            activate_fails: false,
+            activation_stays_hidden: false,
+            activation_changes_document: false,
             select_outcome: Value::Null,
             dom_click_changes_readback: true,
             dom_click_page_mutations: 0,
@@ -613,6 +625,8 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::err(-32000, "Browser window not found")
                 } else if let Some((code, message)) = st.primary_window_error.clone() {
                     MockReply::err(code, &message)
+                } else if st.other_window_target.as_deref() == Some(target_id) {
+                    MockReply::ok(json!({ "windowId": 22 }))
                 } else {
                     let window_id = st
                         .sibling_tabs
@@ -623,9 +637,18 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::ok(json!({ "windowId": window_id }))
                 }
             }
-            "Browser.getWindowBounds" => MockReply::ok(json!({
-                "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
-            })),
+            "Browser.getWindowBounds" => {
+                let id = call.params["windowId"].as_i64().unwrap_or_default();
+                if st.window_bounds_fail == Some(id) {
+                    MockReply::err(-32000, "window closed")
+                } else {
+                    let mut reply = MockReply::ok(json!({
+                        "bounds": { "left": if id == 22 {1600.0} else {0.0}, "top": 0.0, "width": 800.0, "height": 600.0 }
+                    }));
+                    reply.delay = Some(std::time::Duration::from_millis(st.window_bounds_delay_ms));
+                    reply
+                }
+            }
             "Target.attachToTarget" => {
                 st.tab_sessions += 1;
                 let reply =
@@ -801,6 +824,20 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     (None, Some(backend)) => MockReply::ok(json!({ "backendNodeId": backend })),
                     (None, None) => MockReply::err(-32000, "No node found at given location"),
                 }
+            }
+            "Target.activateTarget" => {
+                if st.activate_fails {
+                    MockReply::err(-32000, "fixture activation reply lost")
+                } else {
+                    st.tab_visible = !st.activation_stays_hidden;
+                    if st.activation_changes_document {
+                        st.main_loader = "changed-during-activation".into();
+                    }
+                    MockReply::ok(json!({}))
+                }
+            }
+            "Page.createIsolatedWorld" if is_tab => {
+                MockReply::ok(json!({"executionContextId": 42}))
             }
             "Runtime.evaluate"
                 if call.params["expression"] == "document.visibilityState === 'visible'" =>
@@ -3549,6 +3586,83 @@ async fn navigation_targets_an_inactive_tab_without_activating_it() {
 }
 
 #[tokio::test]
+async fn activate_tab_requires_exact_target_and_verified_visibility() {
+    let f = fixture_with(|st| st.tab_visible = false).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id": target, "tab_id": tab, "snapshot_id":snap["snapshot"]["id"], "session": SESSION}))
+        .await;
+    let receipt = structured(&result);
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    assert_eq!(receipt["visibility_state"], "visible");
+    assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
+    assert_eq!(recorded_calls(&f, "Page.createIsolatedWorld").len(), 1);
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_stale_tab_before_dispatch() {
+    let f = fixture().await;
+    let (target, _) = bind(&f).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id": target, "tab_id": "unknown-tab", "snapshot_id":"p1", "session": SESSION}))
+        .await;
+    assert_ne!(structured(&result)["status"], "ok");
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_stale_document_before_dispatch() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    f.state.lock().unwrap().main_loader = "different-loader".into();
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn activate_tab_never_claims_success_or_retries_after_unverified_dispatch() {
+    for fails in [true, false] {
+        let f = fixture_with(|st| {
+            st.activate_fails = fails;
+            st.activation_stays_hidden = !fails;
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let snap = semantic_snapshot(&f, &target, &tab).await;
+        let result = BrowserActivateTabTool::new(f.engine.clone())
+            .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let receipt = structured(&result);
+        assert_eq!(receipt["error_code"], "tab_activation_unverified");
+        assert_eq!(receipt["blind_retry"], false);
+        assert_eq!(receipt["fresh_observation_required"], true);
+        assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn activate_tab_rejects_document_changed_during_dispatch() {
+    let f = fixture_with(|st| st.activation_changes_document = true).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        structured(&result)["error_code"],
+        "tab_activation_unverified"
+    );
+    assert_eq!(recorded_calls(&f, "Target.activateTarget").len(), 1);
+}
+
+#[tokio::test]
 async fn motion_policy_leaves_an_embedded_application_tab_unemulated() {
     // The default fixture binds an embedded application, which the reduced
     // motion policy must leave alone (#4557).
@@ -5489,6 +5603,103 @@ async fn bound_tabs_keep_the_browser_order_across_binds() {
         assert_eq!(listed, expected, "{s}");
         assert_eq!(s["tabs"][0]["active"], true, "{s}");
     }
+}
+
+#[tokio::test]
+async fn window_bounds_are_read_once_per_window_and_rechecked_on_each_bind() {
+    let f = fixture_with(|st| {
+        for n in 1..5 {
+            st.sibling_tabs.push(json!({
+                "targetId": format!("T_SIBLING_{n}"), "type": "page",
+                "title": format!("Sibling {n}"), "url": format!("https://tab{n}.test/")
+            }));
+        }
+    })
+    .await;
+    for expected in 1..=2 {
+        let result = bind_result(&f).await;
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["tabs"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            recorded_calls(&f, "Browser.getWindowForTarget").len(),
+            expected * 5
+        );
+        assert_eq!(
+            recorded_calls(&f, "Browser.getWindowBounds").len(),
+            expected
+        );
+    }
+    let state = f.state.lock().unwrap();
+    let first_bounds = state
+        .calls
+        .iter()
+        .position(|(_, method, _)| method == "Browser.getWindowBounds")
+        .unwrap();
+    assert_eq!(
+        state.calls[..first_bounds]
+            .iter()
+            .filter(|(_, method, _)| method == "Browser.getWindowForTarget")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn window_bounds_are_rechecked_for_each_distinct_window_and_fail_closed() {
+    let f = fixture_with(|st| {
+        st.other_window_target = Some("T_OTHER".into());
+        st.sibling_tabs.push(json!({"targetId":"T_OTHER", "type":"page", "title":"Other", "url":"https://other.test/"}));
+        st.window_bounds_fail = Some(22);
+    }).await;
+    let result = bind_result(&f).await;
+    assert_eq!(result["status"], "refused", "{result}");
+    assert_eq!(result["refusal"]["code"], "browser_route_unavailable");
+    assert_eq!(recorded_calls(&f, "Browser.getWindowForTarget").len(), 2);
+    assert_eq!(recorded_calls(&f, "Browser.getWindowBounds").len(), 2);
+}
+
+#[tokio::test]
+async fn mutation_rechecks_window_bounds_after_a_prior_snapshot() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let before = recorded_calls(&f, "Browser.getWindowBounds").len();
+    f.state.lock().unwrap().window_bounds_fail = Some(11);
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(structured(&result)["status"], "refused");
+    assert_eq!(
+        recorded_calls(&f, "Browser.getWindowBounds").len(),
+        before + 1
+    );
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn window_bounds_latency_fixture_reports_bounded_round_trips() {
+    let f = fixture_with(|st| {
+        st.window_bounds_delay_ms = 20;
+        for n in 1..5 {
+            st.sibling_tabs.push(json!({
+                "targetId": format!("T_SIBLING_{n}"), "type": "page",
+                "title": format!("Sibling {n}"), "url": format!("https://tab{n}.test/")
+            }));
+        }
+    })
+    .await;
+    let mut elapsed = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        assert_eq!(bind_result(&f).await["status"], "ok");
+        elapsed.push(start.elapsed().as_millis());
+    }
+    elapsed.sort_unstable();
+    println!(
+        "five_tabs=5 runs=5 simulated_bounds_ms=20 median_ms={} bounds_calls={}",
+        elapsed[2],
+        recorded_calls(&f, "Browser.getWindowBounds").len()
+    );
 }
 
 #[tokio::test]
