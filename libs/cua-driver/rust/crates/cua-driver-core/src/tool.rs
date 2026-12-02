@@ -8825,6 +8825,7 @@ mod capability_tests {
         "browser.state",
         "browser.prepare",
         "browser.navigate",
+        "browser.activate",
         "browser.motion.policy",
         "browser.input.click",
         "browser.input.type",
