@@ -129,6 +129,9 @@ pub(super) struct FixtureState {
     /// Extra page targets living in the bound window, after T1 in the
     /// browser's `Target.getTargets` order.
     sibling_tabs: Vec<Value>,
+    other_window_target: Option<String>,
+    window_bounds_fail: Option<i64>,
+    window_bounds_delay_ms: u64,
     /// Fail the read-only prepare probe without closing the WebSocket.
     fail_get_targets: bool,
     silent_get_targets: bool,
@@ -174,6 +177,9 @@ impl Default for FixtureState {
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
+            other_window_target: None,
+            window_bounds_fail: None,
+            window_bounds_delay_ms: 0,
             omit_primary_target: false,
             fail_get_targets: false,
             silent_get_targets: false,
@@ -611,13 +617,24 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::err(-32000, "Browser window not found")
                 } else if let Some((code, message)) = st.primary_window_error.clone() {
                     MockReply::err(code, &message)
+                } else if st.other_window_target.as_deref() == Some(target_id) {
+                    MockReply::ok(json!({ "windowId": 22 }))
                 } else {
                     MockReply::ok(json!({ "windowId": 11 }))
                 }
             }
-            "Browser.getWindowBounds" => MockReply::ok(json!({
-                "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
-            })),
+            "Browser.getWindowBounds" => {
+                let id = call.params["windowId"].as_i64().unwrap_or_default();
+                if st.window_bounds_fail == Some(id) {
+                    MockReply::err(-32000, "window closed")
+                } else {
+                    let mut reply = MockReply::ok(json!({
+                        "bounds": { "left": if id == 22 {1600.0} else {0.0}, "top": 0.0, "width": 800.0, "height": 600.0 }
+                    }));
+                    reply.delay = Some(std::time::Duration::from_millis(st.window_bounds_delay_ms));
+                    reply
+                }
+            }
             "Target.attachToTarget" => {
                 st.tab_sessions += 1;
                 let reply =
@@ -5194,6 +5211,103 @@ async fn bound_tabs_keep_the_browser_order_across_binds() {
         assert_eq!(listed, expected, "{s}");
         assert_eq!(s["tabs"][0]["active"], true, "{s}");
     }
+}
+
+#[tokio::test]
+async fn window_bounds_are_read_once_per_window_and_rechecked_on_each_bind() {
+    let f = fixture_with(|st| {
+        for n in 1..5 {
+            st.sibling_tabs.push(json!({
+                "targetId": format!("T_SIBLING_{n}"), "type": "page",
+                "title": format!("Sibling {n}"), "url": format!("https://tab{n}.test/")
+            }));
+        }
+    })
+    .await;
+    for expected in 1..=2 {
+        let result = bind_result(&f).await;
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["tabs"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            recorded_calls(&f, "Browser.getWindowForTarget").len(),
+            expected * 5
+        );
+        assert_eq!(
+            recorded_calls(&f, "Browser.getWindowBounds").len(),
+            expected
+        );
+    }
+    let state = f.state.lock().unwrap();
+    let first_bounds = state
+        .calls
+        .iter()
+        .position(|(_, method, _)| method == "Browser.getWindowBounds")
+        .unwrap();
+    assert_eq!(
+        state.calls[..first_bounds]
+            .iter()
+            .filter(|(_, method, _)| method == "Browser.getWindowForTarget")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn window_bounds_are_rechecked_for_each_distinct_window_and_fail_closed() {
+    let f = fixture_with(|st| {
+        st.other_window_target = Some("T_OTHER".into());
+        st.sibling_tabs.push(json!({"targetId":"T_OTHER", "type":"page", "title":"Other", "url":"https://other.test/"}));
+        st.window_bounds_fail = Some(22);
+    }).await;
+    let result = bind_result(&f).await;
+    assert_eq!(result["status"], "refused", "{result}");
+    assert_eq!(result["refusal"]["code"], "browser_route_unavailable");
+    assert_eq!(recorded_calls(&f, "Browser.getWindowForTarget").len(), 2);
+    assert_eq!(recorded_calls(&f, "Browser.getWindowBounds").len(), 2);
+}
+
+#[tokio::test]
+async fn mutation_rechecks_window_bounds_after_a_prior_snapshot() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    let before = recorded_calls(&f, "Browser.getWindowBounds").len();
+    f.state.lock().unwrap().window_bounds_fail = Some(11);
+    let result = BrowserActivateTabTool::new(f.engine.clone())
+        .invoke(json!({"target_id":target,"tab_id":tab,"snapshot_id":snap["snapshot"]["id"],"session":SESSION}))
+        .await;
+    assert_eq!(structured(&result)["status"], "refused");
+    assert_eq!(
+        recorded_calls(&f, "Browser.getWindowBounds").len(),
+        before + 1
+    );
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn window_bounds_latency_fixture_reports_bounded_round_trips() {
+    let f = fixture_with(|st| {
+        st.window_bounds_delay_ms = 20;
+        for n in 1..5 {
+            st.sibling_tabs.push(json!({
+                "targetId": format!("T_SIBLING_{n}"), "type": "page",
+                "title": format!("Sibling {n}"), "url": format!("https://tab{n}.test/")
+            }));
+        }
+    })
+    .await;
+    let mut elapsed = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        assert_eq!(bind_result(&f).await["status"], "ok");
+        elapsed.push(start.elapsed().as_millis());
+    }
+    elapsed.sort_unstable();
+    println!(
+        "five_tabs=5 runs=5 simulated_bounds_ms=20 median_ms={} bounds_calls={}",
+        elapsed[2],
+        recorded_calls(&f, "Browser.getWindowBounds").len()
+    );
 }
 
 #[tokio::test]

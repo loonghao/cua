@@ -3,6 +3,9 @@
 
 //! Windows identity and endpoint evidence for the first-class browser tools.
 
+#[path = "browser_command_line_wmi.rs"]
+mod browser_command_line_wmi;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
@@ -759,6 +762,41 @@ fn system_powershell_path() -> Result<PathBuf, BrowserRefusal> {
 }
 
 async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
+    // WMI/COM can be unavailable or stall on a machine. Keep at most one
+    // native worker alive, bound our wait, and preserve the existing CIM
+    // compatibility path when native WMI cannot produce exact data.
+    static WMI_WORKERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let semaphore = WMI_WORKERS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone();
+    if let Some(line) = bounded_wmi_query(semaphore, Duration::from_secs(3), move || {
+        browser_command_line_wmi::query(pid).ok()
+    })
+    .await
+    {
+        return Ok(line);
+    }
+    browser_command_line_powershell(pid).await
+}
+
+async fn bounded_wmi_query<F>(
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    query: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    let permit = semaphore.try_acquire_owned().ok()?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        query()
+    });
+    tokio::time::timeout(timeout, worker).await.ok()?.ok()?
+}
+
+async fn browser_command_line_powershell(pid: u32) -> Result<String, BrowserRefusal> {
     let powershell = system_powershell_path()?;
     let script = format!(
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"
@@ -2675,6 +2713,118 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timed_out_wmi_worker_keeps_its_permit_until_it_finishes() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (release, receiver) = std::sync::mpsc::channel::<()>();
+        let first = bounded_wmi_query(semaphore.clone(), Duration::from_millis(30), move || {
+            let _ = receiver.recv();
+            Some("finished".to_owned())
+        })
+        .await;
+        assert!(first.is_none());
+        let second = bounded_wmi_query(semaphore.clone(), Duration::from_millis(30), || {
+            panic!("a stalled query must not spawn another native worker")
+        })
+        .await;
+        assert!(second.is_none());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while semaphore.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("finished worker should release permit");
+        assert_eq!(
+            bounded_wmi_query(semaphore, Duration::from_secs(1), || Some("safe".into()))
+                .await
+                .as_deref(),
+            Some("safe")
+        );
+    }
+
+    #[tokio::test]
+    async fn command_line_unknown_pid_fails_closed_after_native_fallback() {
+        assert!(browser_command_line(u32::MAX).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn native_wmi_reads_the_same_current_process_command_line_as_cim() {
+        let pid = std::process::id();
+        let native = tokio::task::spawn_blocking(move || browser_command_line_wmi::query(pid))
+            .await
+            .expect("WMI worker must finish")
+            .expect("WMI must read this test process");
+        let cim = browser_command_line_powershell(pid)
+            .await
+            .expect("CIM must read this test process");
+        assert!(
+            native == cim,
+            "native WMI and CIM must agree on the target process"
+        );
+        assert!(browser_command_line_wmi::query(u32::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_wmi_matches_cim_for_owned_unicode_command_line() {
+        let executable = system_powershell_path().unwrap();
+        let mut child = std::process::Command::new(executable)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 20; # 测试 אבג",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("launch owned hidden test process");
+        let pid = child.id();
+        let native =
+            tokio::task::spawn_blocking(move || browser_command_line_wmi::query(pid)).await;
+        let cim = browser_command_line_powershell(pid).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let native = native
+            .expect("WMI worker must finish")
+            .expect("WMI must read owned process");
+        let cim = cim.expect("CIM must read owned process");
+        assert!(
+            native == cim,
+            "WMI and CIM must preserve the same Unicode arguments"
+        );
+        assert!(native.contains("测试 אבג"));
+    }
+
+    #[tokio::test]
+    #[ignore = "manual latency probe; invokes CIM repeatedly"]
+    async fn native_wmi_command_line_latency_comparison() {
+        let pid = std::process::id();
+        let mut native_times = Vec::new();
+        let mut cim_times = Vec::new();
+        for _ in 0..5 {
+            let now = std::time::Instant::now();
+            let native = tokio::task::spawn_blocking(move || browser_command_line_wmi::query(pid))
+                .await
+                .unwrap()
+                .unwrap();
+            native_times.push(now.elapsed().as_millis());
+            let now = std::time::Instant::now();
+            let cim = browser_command_line_powershell(pid).await.unwrap();
+            cim_times.push(now.elapsed().as_millis());
+            assert!(native == cim, "native WMI and CIM must agree");
+        }
+        native_times.sort_unstable();
+        cim_times.sort_unstable();
+        println!(
+            "runs=5 own_process_only=true wmi_ms={native_times:?} powershell_cim_ms={cim_times:?}"
+        );
+    }
 
     fn display(left: i32, top: i32, right: i32, bottom: i32, scale: f64) -> PhysicalDisplay {
         PhysicalDisplay {

@@ -1401,7 +1401,7 @@ impl BrowserEngine {
                 .unwrap_or("")
                 .to_owned();
 
-            let window_geometry = match conn
+            let cdp_window_id = match conn
                 .call(
                     None,
                     "Browser.getWindowForTarget",
@@ -1409,51 +1409,12 @@ impl BrowserEngine {
                 )
                 .await
             {
-                Ok(win) => {
-                    let window_id =
-                        win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                "Browser.getWindowForTarget returned no windowId",
-                            )
-                        })?;
-                    let bounds_v = conn
-                        .call(
-                            None,
-                            "Browser.getWindowBounds",
-                            json!({ "windowId": window_id }),
-                        )
-                        .await
-                        .map_err(|error| {
-                            route_err(
-                                "Browser.getWindowBounds failed while proving the native window",
-                                error,
-                            )
-                        })?;
-                    let b = bounds_v.get("bounds").ok_or_else(|| {
-                        refuse(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            "Browser.getWindowBounds returned no bounds object",
-                        )
-                    })?;
-                    let number = |field: &str| {
-                        b.get(field).and_then(Value::as_f64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("Browser.getWindowBounds returned no numeric {field}"),
-                            )
-                        })
-                    };
-                    Some((
-                        window_id,
-                        Rect::new(
-                            number("left")?,
-                            number("top")?,
-                            number("width")?,
-                            number("height")?,
-                        ),
-                    ))
-                }
+                Ok(win) => Some(win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
+                    refuse(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        "Browser.getWindowForTarget returned no windowId",
+                    )
+                })?),
                 // Electron's browser endpoint can omit this Browser-domain
                 // method entirely. Retain only that explicit unsupported
                 // shape; every transient/vanished-target error fails the
@@ -1474,11 +1435,60 @@ impl BrowserEngine {
             };
             out.push(CdpWindowCandidate {
                 cdp_target_id: target_id,
-                cdp_window_id: window_geometry.map(|(window_id, _)| window_id),
+                cdp_window_id,
                 title,
                 url,
-                bounds: window_geometry.map(|(_, bounds)| bounds),
+                bounds: None,
             });
+        }
+        // Read bounds after discovering every page/window relation so the
+        // geometry is fresh at the end of this proof. The map is scoped to
+        // this invocation; later observations and mutations re-read bounds.
+        let mut window_bounds = HashMap::<i64, Rect>::new();
+        for candidate in &mut out {
+            let Some(window_id) = candidate.cdp_window_id else {
+                continue;
+            };
+            let bounds = if let Some(bounds) = window_bounds.get(&window_id) {
+                *bounds
+            } else {
+                let bounds_v = conn
+                    .call(
+                        None,
+                        "Browser.getWindowBounds",
+                        json!({ "windowId": window_id }),
+                    )
+                    .await
+                    .map_err(|error| {
+                        route_err(
+                            "Browser.getWindowBounds failed while proving the native window",
+                            error,
+                        )
+                    })?;
+                let b = bounds_v.get("bounds").ok_or_else(|| {
+                    refuse(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        "Browser.getWindowBounds returned no bounds object",
+                    )
+                })?;
+                let number = |field: &str| {
+                    b.get(field).and_then(Value::as_f64).ok_or_else(|| {
+                        refuse(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            format!("Browser.getWindowBounds returned no numeric {field}"),
+                        )
+                    })
+                };
+                let bounds = Rect::new(
+                    number("left")?,
+                    number("top")?,
+                    number("width")?,
+                    number("height")?,
+                );
+                window_bounds.insert(window_id, bounds);
+                bounds
+            };
+            candidate.bounds = Some(bounds);
         }
         Ok(out)
     }
