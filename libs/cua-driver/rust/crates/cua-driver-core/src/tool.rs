@@ -2067,6 +2067,10 @@ impl ToolRegistry {
         context: &crate::session_authorization::EffectiveAuthorizationContext,
         evidence: &TrustedInvocationEvidence,
     ) -> ToolResult {
+        // Before anything reads `window_id`: a decimal-string id becomes the
+        // integer every reader below expects (#5617).
+        let mut args = args;
+        cua_driver_contract::window_id::normalize_window_id_args(&mut args);
         let seed = crate::recovery_hint::Seed::from_args(&args);
         let nudge_args = serde_json::json!({
             "pid": args.get("pid"),
@@ -2693,35 +2697,40 @@ impl ToolRegistry {
         });
         let pending_turn = should_record
             .then(|| {
-                // Use the same trusted identities the recording owner was minted from.
-                let caller = crate::recording::RecordingCaller {
-                    session: identity.lifecycle(),
-                    transport: identity.transport(),
-                };
-                if private_consent_turn {
-                    self.recording.begin_private_turn(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                    )
-                } else {
-                    // A capture-bound click whose capture is already unknown,
-                    // expired, or superseded is refused by every platform
-                    // adapter before dispatch. Do not walk the application for
-                    // evidence of an action that cannot happen.
-                    let predicted_refusal =
-                        matches!(resolved_name, "click" | "double_click" | "right_click")
-                            .then(|| self.capture_service.predict_action_refusal(&args))
-                            .flatten();
-                    self.recording.begin_turn_with_refusal_hint(
-                        resolved_name,
-                        &recording_args,
-                        start_ms,
-                        caller,
-                        predicted_refusal,
-                    )
-                }
+                // Beginning a turn captures the target's accessibility state:
+                // a bounded walk that waits on a worker thread and may retry
+                // after a sleep, so it must not hold an async worker.
+                crate::blocking::run_blocking_section(|| {
+                    // Use the same trusted identities the recording owner was minted from.
+                    let caller = crate::recording::RecordingCaller {
+                        session: identity.lifecycle(),
+                        transport: identity.transport(),
+                    };
+                    if private_consent_turn {
+                        self.recording.begin_private_turn(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                        )
+                    } else {
+                        // A capture-bound click whose capture is already unknown,
+                        // expired, or superseded is refused by every platform
+                        // adapter before dispatch. Do not walk the application for
+                        // evidence of an action that cannot happen.
+                        let predicted_refusal =
+                            matches!(resolved_name, "click" | "double_click" | "right_click")
+                                .then(|| self.capture_service.predict_action_refusal(&args))
+                                .flatten();
+                        self.recording.begin_turn_with_refusal_hint(
+                            resolved_name,
+                            &recording_args,
+                            start_ms,
+                            caller,
+                            predicted_refusal,
+                        )
+                    }
+                })
             })
             .flatten();
 
@@ -2876,12 +2885,16 @@ impl ToolRegistry {
         // stream stays the actual user-action sequence (not the meta
         // start/stop frames).
         if let Some(pending_turn) = pending_turn {
-            self.recording.finish_turn_with_outcome(
-                pending_turn,
-                recording_result_text.as_deref().unwrap_or(""),
-                result.action_record.as_ref(),
-                result.is_error == Some(true),
-            );
+            // The after-state capture walks the target's accessibility tree
+            // with the same waits as the before-state capture.
+            crate::blocking::run_blocking_section(|| {
+                self.recording.finish_turn_with_outcome(
+                    pending_turn,
+                    recording_result_text.as_deref().unwrap_or(""),
+                    result.action_record.as_ref(),
+                    result.is_error == Some(true),
+                );
+            });
         }
 
         if renamed_tool(original_name).is_some() {
@@ -5051,6 +5064,56 @@ resources:
     }
 
     #[tokio::test]
+    async fn a_closed_transports_unnamed_session_stays_ended_for_a_label_naming_it() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = observation_registry(None, hits.clone());
+        let context = standard_context();
+        let call = |transport: &str, session: Option<&str>| {
+            let mut args = serde_json::json!({
+                "_transport_session_id": transport,
+                "pid": 42,
+                "window_id": 7,
+            });
+            if let Some(session) = session {
+                args["session"] = serde_json::json!(session);
+            }
+            let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+            registry.invoke_with_context_and_evidence(
+                "get_window_state",
+                args,
+                context.clone(),
+                evidence,
+            )
+        };
+        // The transport's call without a label runs on its unnamed session,
+        // whose private id is the one a `session` label of the same text gets.
+        assert_ne!(call("closed-unnamed", None).await.is_error, Some(true));
+        let unnamed = context.runtime_session_key("closed-unnamed");
+        assert_eq!(
+            crate::session::end_sessions_for_owner(
+                &unnamed,
+                crate::session::SessionEndReason::ProcessExit,
+            ),
+            1
+        );
+        crate::session::age_closed_transport_past_grace(&unnamed);
+        crate::session::forget_released_tombstones();
+
+        let late = call("other-transport", Some("closed-unnamed")).await;
+        assert_eq!(
+            late.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "session_ended"
+        );
+        assert!(crate::session::is_session_ended(&unnamed));
+        assert!(crate::capture_scope::get_session(&unnamed).is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        crate::session::forget_ended_sessions_with_prefix(&format!(
+            "__cua_runtime_{}:",
+            context.runtime_scope_key()
+        ));
+    }
+
+    #[tokio::test]
     async fn a_grant_approved_after_end_session_does_not_reach_the_next_episode() {
         let provider = Arc::new(GatedProvider {
             gate: tokio::sync::Semaphore::new(0),
@@ -6091,6 +6154,53 @@ resources:
         assert!(!marked(&last_args.lock().unwrap()));
     }
 
+    /// #5617: a client that cannot hold a window id above 2^53 - 1 as a
+    /// number passes the decimal string the boundary emitted; the tool sees
+    /// the exact `u64`, whether the id is a top-level argument or sits in a
+    /// typed `target`.
+    #[tokio::test]
+    async fn dispatch_turns_a_decimal_string_window_id_into_the_exact_integer() {
+        const ID: u64 = 8_150_598_731_930_175_945;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let last_args = Arc::new(Mutex::new(None));
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(ArgumentProbe {
+            hits: hits.clone(),
+            last_args: last_args.clone(),
+            def: super::ToolDef {
+                name: "click".into(),
+                description: "test input".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "scope": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+        }));
+        let registry = Arc::new(registry);
+
+        for args in [
+            serde_json::json!({"pid": 7, "window_id": ID.to_string()}),
+            serde_json::json!({"target": {"kind": "window", "pid": 7, "window_id": ID.to_string()}}),
+        ] {
+            let result = registry
+                .invoke_with_context("click", args.clone(), standard_context())
+                .await;
+            assert_ne!(result.is_error, Some(true), "{args}: {result:?}");
+            let received = last_args.lock().unwrap().take().expect("arguments");
+            assert_eq!(received["window_id"].as_u64(), Some(ID), "{args}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn dispatch_checks_argument_names_after_alias_normalization() {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -6450,73 +6560,84 @@ resources:
     }
 
     #[tokio::test]
-    async fn desktop_background_click_refuses_before_platform_invocation() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let last_args = Arc::new(Mutex::new(None));
-        let mut registry = super::ToolRegistry::new();
-        registry.register(Box::new(ArgumentProbe {
-            hits: hits.clone(),
-            last_args,
-            def: super::ToolDef {
-                name: "click".into(),
-                description: "test input".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "delivery_mode": crate::tool_schema::delivery_mode_schema()
-                    }
-                }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            },
-        }));
-
-        for args in [
-            serde_json::json!({
-                "target": {"kind": "desktop", "display_id": "primary"},
-                "delivery_mode": "background",
-                "x": 10,
-                "y": 20
-            }),
-            serde_json::json!({
-                "scope": "desktop",
-                "dispatch": "background",
-                "x": 10,
-                "y": 20
-            }),
+    async fn desktop_background_pointer_input_refuses_before_platform_invocation() {
+        for (tool, reason) in [
+            (
+                "click",
+                cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
+            ),
+            (
+                "scroll",
+                cua_driver_contract::ScrollInput::DESKTOP_BACKGROUND_MESSAGE,
+            ),
         ] {
-            let result = registry
-                .invoke_with_context("click", args, standard_context())
-                .await;
-            assert_eq!(result.is_error, Some(true));
-            let mut structured = result.structured_content.expect("structured refusal");
-            // The refusal also carries a recovery hint (see `recovery_hint`).
-            let hint = structured
-                .as_object_mut()
-                .and_then(|object| object.remove("hint"))
-                .expect("a desktop background refusal carries a hint");
-            assert!(hint
-                .as_str()
-                .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
-            assert_eq!(
-                structured,
+            let hits = Arc::new(AtomicUsize::new(0));
+            let last_args = Arc::new(Mutex::new(None));
+            let mut registry = super::ToolRegistry::new();
+            registry.register(Box::new(ArgumentProbe {
+                hits: hits.clone(),
+                last_args,
+                def: super::ToolDef {
+                    name: tool.into(),
+                    description: "test input".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "delivery_mode": crate::tool_schema::delivery_mode_schema()
+                        }
+                    }),
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                },
+            }));
+
+            for args in [
                 serde_json::json!({
-                    "code": "background_unavailable",
-                    "effect": "refused",
-                    "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                    "escalation": {
-                        "recommended": "foreground",
-                        "reason": cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
-                    },
-                })
-            );
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                0,
-                "refusal must occur before the platform tool is invoked"
-            );
+                    "target": {"kind": "desktop", "display_id": "primary"},
+                    "delivery_mode": "background",
+                    "x": 10,
+                    "y": 20
+                }),
+                serde_json::json!({
+                    "scope": "desktop",
+                    "dispatch": "background",
+                    "x": 10,
+                    "y": 20
+                }),
+            ] {
+                let result = registry
+                    .invoke_with_context(tool, args, standard_context())
+                    .await;
+                assert_eq!(result.is_error, Some(true));
+                let mut structured = result.structured_content.expect("structured refusal");
+                // The refusal also carries a recovery hint (see `recovery_hint`).
+                let hint = structured
+                    .as_object_mut()
+                    .and_then(|object| object.remove("hint"))
+                    .expect("a desktop background refusal carries a hint");
+                assert!(hint
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
+                assert_eq!(
+                    structured,
+                    serde_json::json!({
+                        "code": "background_unavailable",
+                        "effect": "refused",
+                        "suggestion": "Retry this action with delivery_mode:\"foreground\".",
+                        "escalation": {
+                            "recommended": "foreground",
+                            "reason": reason,
+                        },
+                    })
+                );
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    0,
+                    "{tool}: refusal must occur before the platform tool is invoked"
+                );
+            }
         }
     }
 
