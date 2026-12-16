@@ -656,8 +656,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 if st.window_bounds_fail == Some(id) {
                     MockReply::err(-32000, "window closed")
                 } else {
+                    // Same-frame peers also use ID 22. Only the explicit offset fixture moves it.
+                    let left = if id == 22 && st.other_window_target.is_some() {
+                        1600.0
+                    } else {
+                        0.0
+                    };
                     let mut reply = MockReply::ok(json!({
-                        "bounds": { "left": if id == 22 {1600.0} else {0.0}, "top": 0.0, "width": 800.0, "height": 600.0 }
+                        "bounds": { "left": left, "top": 0.0, "width": 800.0, "height": 600.0 }
                     }));
                     reply.delay = Some(std::time::Duration::from_millis(st.window_bounds_delay_ms));
                     reply
