@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use indexmap::IndexMap;
@@ -51,6 +52,7 @@ use super::platform::{
 use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
 use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
+use super::route_cache::{RouteCache, RouteCacheKey, RouteCacheState};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
     OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
@@ -92,6 +94,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
+    route_cache: RouteCache,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
     weak_self: Weak<Self>,
 }
@@ -850,6 +853,7 @@ impl BrowserEngine {
             protected_resource_ownership,
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
+            route_cache: RouteCache::default(),
             session_end_hook: Mutex::new(None),
             weak_self: weak_self.clone(),
         });
@@ -860,6 +864,7 @@ impl BrowserEngine {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
                     engine.store.remove_session(session_id);
+                    engine.route_cache.invalidate_session(session_id);
                     engine.cleanup_prepared_session(session_id);
                     let ended = engine.existing_profile_grants.end_session(session_id);
                     // A normal session end parks the already-consented socket
@@ -1661,7 +1666,7 @@ impl BrowserEngine {
         transport_session: Option<&str>,
         pid: i64,
         window_id: u64,
-    ) -> Result<(String, TargetRecord), BrowserRefusal> {
+    ) -> Result<(String, TargetRecord, RouteCacheState), BrowserRefusal> {
         let class = self.platform.classify_browser(pid).await?;
         if !class.is_browser {
             return Err(refuse(
@@ -1672,6 +1677,8 @@ impl BrowserEngine {
         if !class.supports_cdp {
             return Err(unsupported_engine_refusal(&class, "bind_native_window"));
         }
+        let cache_key = RouteCacheKey::new(session, pid, window_id, class.product_kind);
+        let route_cache_state = self.route_cache.lookup(&cache_key, Instant::now());
 
         let mut grant = self
             .attached_existing_profile_grant(session, transport_session, pid)
@@ -1825,7 +1832,8 @@ impl BrowserEngine {
         };
         let target_id = self.store.mint_target(session, record.clone());
         let record = self.store.get_target(session, &target_id)?;
-        Ok((target_id, record))
+        self.route_cache.remember(cache_key, Instant::now());
+        Ok((target_id, record, route_cache_state))
     }
 
     pub(crate) async fn native_window_checked(

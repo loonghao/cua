@@ -964,7 +964,7 @@ impl Tool for GetBrowserStateTool {
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
             .await
         {
-            Ok((target_id, record)) => {
+            Ok((target_id, record, route_cache_state)) => {
                 let tabs: Vec<Value> = record
                     .tabs
                     .values()
@@ -999,6 +999,10 @@ impl Tool for GetBrowserStateTool {
                     "endpoint_transport": record.endpoint_transport,
                     "endpoint_access_class": record.endpoint_access_class,
                     "mutation_allowed": record.quality == BindingQuality::Exact,
+                    "route_cache": {
+                        "state": route_cache_state.as_str(),
+                        "revalidated": true,
+                    },
                     "native_title": record.native_title,
                     "tabs": tabs,
                 }))

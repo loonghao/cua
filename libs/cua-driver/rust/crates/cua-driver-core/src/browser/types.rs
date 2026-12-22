@@ -57,7 +57,7 @@ pub enum BrowserEngineFamily {
 /// Browser product identity attested by the platform adapter. Engine family
 /// alone is insufficient for acting setup because Chromium products expose
 /// different internal URLs and accessibility labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserProduct {
     GoogleChrome,
