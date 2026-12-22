@@ -6,7 +6,7 @@ created: 2026-12-23
 last_updated: 2026-12-23
 status: review
 discussion: GitHub issue creation is currently unavailable because issues are disabled in loonghao/cua
-rfc_pr:
+rfc_pr: https://github.com/loonghao/cua/pull/24
 implementation:
 supersedes:
 superseded_by:
@@ -216,3 +216,4 @@ Each step must preserve a cold-path fallback and must report structured refusal 
 ## Decision record
 
 Pending review. GitHub issue creation was unavailable because the repository has Issues disabled. This PR records the proposal and its implementation boundaries until maintainers choose the canonical discussion location.
+
