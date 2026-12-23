@@ -628,7 +628,12 @@ fn screenshot_request(args: &Value) -> Result<TabScreenshotRequest, ToolResult> 
     })
 }
 
-fn format_bind_result(target_id: String, record: &super::store::TargetRecord) -> ToolResult {
+fn format_bind_result(
+    target_id: String,
+    record: &super::store::TargetRecord,
+    state: super::route_cache::RouteCacheState,
+    elapsed: std::time::Duration,
+) -> ToolResult {
     use std::fmt::Write as _;
 
     let tabs: Vec<Value> = record
@@ -674,6 +679,11 @@ fn format_bind_result(target_id: String, record: &super::store::TargetRecord) ->
         "target_id": target_id,
         "binding_quality": quality,
         "binding_route": binding_route,
+        "route_cache": {
+            "state": state.as_str(),
+            "elapsed_us": elapsed.as_micros(),
+            "revalidated": true,
+        },
         "endpoint_transport": record.endpoint_transport,
         "endpoint_access_class": record.endpoint_access_class,
         "mutation_allowed": record.quality == BindingQuality::Exact,
@@ -1100,12 +1110,15 @@ impl Tool for GetBrowserStateTool {
         };
 
         let transport_session = args.opt_str("_transport_session_id");
+        let started = std::time::Instant::now();
         match self
             .engine
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
             .await
         {
-            Ok((target_id, record)) => format_bind_result(target_id, &record),
+            Ok((target_id, record, state)) => {
+                format_bind_result(target_id, &record, state, started.elapsed())
+            }
             Err(refusal) => refusal.to_tool_result(),
         }
     }
@@ -5918,7 +5931,12 @@ mod tests {
             tabs,
         };
 
-        let result = format_bind_result("bt-123".into(), &record);
+        let result = format_bind_result(
+            "bt-123".into(),
+            &record,
+            crate::browser::route_cache::RouteCacheState::Cold,
+            std::time::Duration::ZERO,
+        );
         let text = match &result.content[0] {
             Content::Text { text, .. } => text,
             other => panic!("expected text content, got {other:?}"),
@@ -5944,7 +5962,12 @@ mod tests {
 
         let mut empty_record = record;
         empty_record.tabs.clear();
-        let empty_result = format_bind_result("bt-empty".into(), &empty_record);
+        let empty_result = format_bind_result(
+            "bt-empty".into(),
+            &empty_record,
+            crate::browser::route_cache::RouteCacheState::Cold,
+            std::time::Duration::ZERO,
+        );
         let empty_text = match &empty_result.content[0] {
             Content::Text { text, .. } => text,
             other => panic!("expected text content, got {other:?}"),

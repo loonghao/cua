@@ -627,7 +627,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         "targetId": "T1",
                         "type": "page",
                         "title": "Fixture",
-                        "url": "https://fixture.test/",
+                        "url": st.main_url.clone(),
                         "attached": false,
                     }));
                 }
@@ -680,7 +680,11 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     let mut reply = MockReply::ok(json!({
                         "bounds": { "left": left, "top": 0.0, "width": 800.0, "height": 600.0 }
                     }));
-                    reply.delay = Some(std::time::Duration::from_millis(st.window_bounds_delay_ms));
+                    // A zero-duration Tokio sleep still waits for the next timer tick.
+                    if st.window_bounds_delay_ms > 0 {
+                        reply.delay =
+                            Some(std::time::Duration::from_millis(st.window_bounds_delay_ms));
+                    }
                     reply
                 }
             }
@@ -6045,6 +6049,95 @@ async fn bind_result(f: &Fixture) -> Value {
         .invoke(json!({ "pid": 1, "window_id": 7, "session": SESSION }))
         .await;
     structured(&result).clone()
+}
+
+#[tokio::test]
+async fn route_cache_reuses_only_the_live_binding_and_drops_snapshots() {
+    let f = fixture().await;
+    let first = bind_result(&f).await;
+    let target = first["target_id"].as_str().unwrap();
+    let tab = first["tabs"][0]["tab_id"].as_str().unwrap();
+    assert_eq!(first["route_cache"]["state"], "cold");
+    assert_eq!(snapshot(&f, target, tab).await["status"], "ok");
+    let read = || f.engine.store.get_target(SESSION, target).unwrap();
+    assert!(!read().tabs[tab].snapshots.is_empty());
+    let second = bind_result(&f).await;
+    assert_eq!(second["route_cache"]["state"], "reused");
+    assert_eq!(second["route_cache"]["revalidated"], true);
+    assert_eq!(second["target_id"], target);
+    assert_eq!(second["tabs"][0]["tab_id"], tab);
+    assert!(read().tabs[tab].snapshots.is_empty());
+    assert_eq!(f.engine.store.target_count(SESSION), 1);
+    f.state.lock().unwrap().main_url = "https://fixture.test/next?private=yes".into();
+    let next = bind_result(&f).await;
+    assert_eq!(next["route_cache"]["state"], "cold");
+    assert_ne!(next["tabs"][0]["tab_id"], tab);
+    assert!(!next["route_cache"].to_string().contains("private"));
+}
+
+#[tokio::test]
+async fn route_cache_refusal_and_transport_replacement_force_new_ids() {
+    let f = fixture().await;
+    let first = bind_result(&f).await;
+    let target = first["target_id"].as_str().unwrap();
+    let record = f.engine.store.get_target(SESSION, target).unwrap();
+    f.engine.pool.evict(&record.ws_url).await;
+    let next = bind_result(&f).await;
+    assert_eq!(next["route_cache"]["state"], "cold");
+    assert_ne!(next["target_id"], target);
+    f.state.lock().unwrap().fail_get_targets = true;
+    assert_eq!(bind_result(&f).await["status"], "refused");
+    f.state.lock().unwrap().fail_get_targets = false;
+    assert_eq!(bind_result(&f).await["route_cache"]["state"], "cold");
+}
+
+#[tokio::test]
+async fn route_cache_rechecks_process_and_session() {
+    let f = fixture().await;
+    let bound = bind_result(&f).await;
+    let target = bound["target_id"].as_str().unwrap();
+    f.engine
+        .store
+        .update_target(SESSION, target, |old| old.fingerprint.start_time = Some(98));
+    let next = bind_result(&f).await;
+    assert_eq!(next["route_cache"]["state"], "cold");
+    assert_ne!(next["target_id"], target);
+    let other = f
+        .engine
+        .bind_native("another-route", None, 1, 7)
+        .await
+        .unwrap();
+    assert_eq!(other.2.as_str(), "cold");
+    assert_ne!(other.0, next["target_id"]);
+}
+
+#[tokio::test]
+async fn route_cache_reports_cold_and_revalidated_binding_times() {
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for i in 0..21 {
+        // Each pair starts without a socket, grant or prior target.
+        let f = fixture().await;
+        let session = format!("route-bench-{i}");
+        for (state, times) in [("cold", &mut cold), ("reused", &mut warm)] {
+            let tool = GetBrowserStateTool::new(f.engine.clone());
+            let result = tool
+                .invoke(json!({"pid":1, "window_id":7, "session":session}))
+                .await;
+            let receipt = &structured(&result)["route_cache"];
+            assert_eq!(receipt["state"], state);
+            times.push(receipt["elapsed_us"].as_u64().unwrap());
+        }
+        assert_eq!(f.engine.store.target_count(&session), 1);
+        crate::session::fire_session_end(&session);
+        assert_eq!(f.engine.store.target_count(&session), 0);
+    }
+    cold.sort_unstable();
+    warm.sort_unstable();
+    println!(
+        "mock_bind_us pairs=21 cold_p50={} reused_p50={} cold_p95={} reused_p95={}",
+        cold[10], warm[10], cold[19], warm[19]
+    );
 }
 
 #[tokio::test]
