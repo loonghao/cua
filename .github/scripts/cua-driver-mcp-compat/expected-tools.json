@@ -13,6 +13,7 @@
   },
   "baseTools": [
     "bring_to_front",
+    "browser_activate_tab",
     "browser_click",
     "browser_dialog",
     "browser_download",
