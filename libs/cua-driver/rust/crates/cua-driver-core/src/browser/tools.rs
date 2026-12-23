@@ -959,6 +959,7 @@ impl Tool for GetBrowserStateTool {
         };
 
         let transport_session = args.opt_str("_transport_session_id");
+        let started = std::time::Instant::now();
         match self
             .engine
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
@@ -1001,6 +1002,7 @@ impl Tool for GetBrowserStateTool {
                     "mutation_allowed": record.quality == BindingQuality::Exact,
                     "route_cache": {
                         "state": route_cache_state.as_str(),
+                        "elapsed_us": started.elapsed().as_micros(),
                         "revalidated": true,
                     },
                     "native_title": record.native_title,

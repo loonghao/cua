@@ -28,7 +28,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use indexmap::IndexMap;
@@ -1658,8 +1657,7 @@ impl BrowserEngine {
 
     // ── Binding (get_browser_state, pid + window_id mode) ──────────────
 
-    /// Classify, inspect, discover, correlate — and mint a target
-    /// capability on success. `session` must already be explicit.
+    /// Reuse target and tab IDs only after full correlation in this session.
     pub(crate) async fn bind_native(
         &self,
         session: &str,
@@ -1667,6 +1665,8 @@ impl BrowserEngine {
         pid: i64,
         window_id: u64,
     ) -> Result<(String, TargetRecord, RouteCacheState), BrowserRefusal> {
+        let cache_key = RouteCacheKey::new(session, pid, window_id);
+        let previous = self.route_cache.take(&cache_key);
         let class = self.platform.classify_browser(pid).await?;
         if !class.is_browser {
             return Err(refuse(
@@ -1677,8 +1677,6 @@ impl BrowserEngine {
         if !class.supports_cdp {
             return Err(unsupported_engine_refusal(&class, "bind_native_window"));
         }
-        let cache_key = RouteCacheKey::new(session, pid, window_id, class.product_kind);
-        let route_cache_state = self.route_cache.lookup(&cache_key, Instant::now());
 
         let mut grant = self
             .attached_existing_profile_grant(session, transport_session, pid)
@@ -1794,11 +1792,10 @@ impl BrowserEngine {
             Some(window_id) => c.cdp_window_id == Some(window_id),
             None => c.cdp_target_id == candidate.cdp_target_id,
         }) {
-            let tab_id = self.store.mint_tab_id();
             tabs.insert(
-                tab_id.clone(),
+                c.cdp_target_id.clone(),
                 TabRecord {
-                    tab_id,
+                    tab_id: String::new(),
                     cdp_target_id: c.cdp_target_id.clone(),
                     title: c.title.clone(),
                     url: c.url.clone(),
@@ -1830,9 +1827,15 @@ impl BrowserEngine {
             quality,
             tabs,
         };
-        let target_id = self.store.mint_target(session, record.clone());
+        let (target_id, route_cache_state) = self.route_cache.bind(
+            &self.store,
+            cache_key,
+            previous,
+            class.product_kind,
+            &conn,
+            record,
+        );
         let record = self.store.get_target(session, &target_id)?;
-        self.route_cache.remember(cache_key, Instant::now());
         Ok((target_id, record, route_cache_state))
     }
 

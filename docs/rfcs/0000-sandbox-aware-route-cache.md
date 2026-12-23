@@ -7,7 +7,7 @@ last_updated: 2026-12-23
 status: review
 discussion: GitHub issue creation is currently unavailable because issues are disabled in loonghao/cua
 rfc_pr: https://github.com/loonghao/cua/pull/24
-implementation:
+implementation: https://github.com/loonghao/cua/pull/24
 supersedes:
 superseded_by:
 ---
@@ -178,6 +178,37 @@ A cache miss is always safe and follows the existing cold path. A cache corrupti
 - Telemetry does not contain URLs beyond approved origin scope, query strings, fragments, tab titles, page refs, or user data.
 - The sandbox cannot inherit a user profile unless a separate explicit contract grants that behavior.
 - Background route success requires focus, z-order, cursor, and input-leak evidence where the platform contract advertises those guarantees.
+
+## Implementation and measurement
+
+The Python SDK exposes `cua.background.BackgroundSession`. A caller supplies a
+connected client, explicitly approved local sandbox references and a synchronous
+policy callback. The session lists only local machines, checks the ready phase
+and obtains the spacesd capability manifest within a 750 ms default budget.
+It caches ready routes for five seconds and unavailable results for one second.
+An unknown result, cancellation or failed revalidation invalidates the cache.
+The session checks the current machine, runtime, reported provider generation,
+service manifest and authorization before each command. An existing browser
+or editor is outside this API. No missing sandbox causes a foreground fallback.
+
+An optional private preference directory records only the successful or chosen
+machine kind, source, schema and seven-day expiry. File names scope the choice
+to the workspace, platform, SDK version and task class. Users can clear the
+preference. A new session always requires fresh approval and discovery.
+
+The driver keeps up to 128 session-local hints for five seconds. A bind still
+rechecks the grant, process birth, exact window, approved connection, generation
+and live tab inventory. Only an identical binding can reuse the target and tab
+identifiers. The index borrows the socket weakly, clears snapshots on reuse
+and consumes the hint before discovery. A refused bind cannot re-arm it.
+The response reports `route_cache.state`, `revalidated` and `elapsed_us`.
+
+Run `pytest -q -s tests/test_background.py` from the Python SDK with the
+native wheel staged. Run `cargo test -p cua-driver-core --lib route_cache
+-- --nocapture --test-threads=1` from the Rust driver workspace.
+The first benchmark measures mock readiness discovery. The second includes
+fresh CDP correlation against a loopback fixture. Neither measures an
+authenticated browser operation or guarantees lower end-to-end latency.
 
 ## Implementation plan
 

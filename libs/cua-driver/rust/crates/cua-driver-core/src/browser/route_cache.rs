@@ -1,200 +1,178 @@
-//! Session-scoped route receipts.
-//!
-//! A receipt is a warm-path hint. It never grants permission, replaces
-//! revalidation, or stores browser credentials, tabs, page refs, or handles.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! A bounded index into the existing session store. No socket is kept alive
+//! and no page content, URL, DOM reference or grant is copied into the index.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::types::BrowserProduct;
+use super::cdp_ws::CdpConnection;
+use super::store::{BrowserStore, TargetRecord};
+use super::types::{BindingQuality, BrowserProduct};
 
-const DEFAULT_TTL: Duration = Duration::from_secs(5);
+const TTL: Duration = Duration::from_secs(5);
+const CAPACITY: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RouteCacheKey {
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct RouteCacheKey {
     session: String,
     pid: i64,
     window_id: u64,
-    product: BrowserProduct,
 }
 
 impl RouteCacheKey {
-    pub(crate) fn new(session: &str, pid: i64, window_id: u64, product: BrowserProduct) -> Self {
+    pub(super) fn new(session: &str, pid: i64, window_id: u64) -> Self {
         Self {
             session: session.to_owned(),
             pid,
             window_id,
-            product,
         }
-    }
-
-    fn belongs_to_session(&self, session: &str) -> bool {
-        self.session == session
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteCacheState {
     Cold,
-    WarmCandidate,
+    Reused,
 }
 
 impl RouteCacheState {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Cold => "cold",
-            Self::WarmCandidate => "warm_candidate",
+            Self::Reused => "reused",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RouteReceipt {
-    expires_at: Instant,
+pub(super) struct Receipt {
+    expires: Instant,
+    target: String,
+    product: BrowserProduct,
+    connection: Weak<CdpConnection>,
 }
 
-#[derive(Debug)]
-pub(crate) struct RouteCache {
-    entries: std::sync::Mutex<HashMap<RouteCacheKey, RouteReceipt>>,
-    ttl: Duration,
-}
-
-impl Default for RouteCache {
-    fn default() -> Self {
-        Self::with_ttl(DEFAULT_TTL)
-    }
+#[derive(Default)]
+pub(super) struct RouteCache {
+    entries: Mutex<HashMap<RouteCacheKey, Receipt>>,
 }
 
 impl RouteCache {
-    #[cfg(test)]
-    pub(crate) fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            entries: std::sync::Mutex::new(HashMap::new()),
-            ttl,
-        }
-    }
-
-    #[cfg(not(test))]
-    fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            entries: std::sync::Mutex::new(HashMap::new()),
-            ttl,
-        }
-    }
-
-    pub(crate) fn lookup(&self, key: &RouteCacheKey, now: Instant) -> RouteCacheState {
-        let mut entries = self.entries.lock().unwrap();
-        match entries.get(key).copied() {
-            Some(receipt) if receipt.expires_at > now => RouteCacheState::WarmCandidate,
-            Some(_) => {
-                entries.remove(key);
-                RouteCacheState::Cold
-            }
-            None => RouteCacheState::Cold,
-        }
-    }
-
-    pub(crate) fn remember(&self, key: RouteCacheKey, now: Instant) {
-        self.entries.lock().unwrap().insert(
-            key,
-            RouteReceipt {
-                expires_at: now + self.ttl,
-            },
-        );
-    }
-
-    pub(crate) fn invalidate_session(&self, session: &str) {
+    // Consume the hint before discovery. Failure or cancellation leaves it cold.
+    pub(super) fn take(&self, key: &RouteCacheKey) -> Option<Receipt> {
         self.entries
             .lock()
             .unwrap()
-            .retain(|key, _| !key.belongs_to_session(session));
+            .remove(key)
+            .filter(|r| r.expires > Instant::now())
     }
+
+    pub(super) fn bind(
+        &self,
+        store: &BrowserStore,
+        key: RouteCacheKey,
+        previous: Option<Receipt>,
+        product: BrowserProduct,
+        connection: &Arc<CdpConnection>,
+        mut fresh: TargetRecord,
+    ) -> (String, RouteCacheState) {
+        let now = Instant::now();
+        let socket = Arc::downgrade(connection);
+        let eligible =
+            fresh.quality == BindingQuality::Exact && fresh.fingerprint.start_time.is_some();
+        let reused = previous
+            .filter(|r| {
+                eligible && now < r.expires && product == r.product && r.connection.ptr_eq(&socket)
+            })
+            .and_then(|receipt| {
+                let mut matched = false;
+                store.update_target(&key.session, &receipt.target, |old| {
+                    if !same_binding(old, &fresh) {
+                        return;
+                    }
+                    // Keep the public binding IDs only. Every observation, including
+                    // a same-URL reload, starts with an empty snapshot namespace.
+                    for tab in old.tabs.values_mut() {
+                        tab.snapshots.clear();
+                    }
+                    matched = true;
+                });
+                matched.then_some(receipt.target)
+            });
+        let (target, state) = if let Some(id) = reused {
+            (id, RouteCacheState::Reused)
+        } else {
+            fresh.tabs = fresh
+                .tabs
+                .into_values()
+                .map(|mut tab| {
+                    tab.tab_id = store.mint_tab_id();
+                    (tab.tab_id.clone(), tab)
+                })
+                .collect();
+            (
+                store.mint_target(&key.session, fresh),
+                RouteCacheState::Cold,
+            )
+        };
+        if eligible {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.len() >= CAPACITY {
+                entries.retain(|_, r| now < r.expires && r.connection.strong_count() > 0);
+            }
+            if entries.len() >= CAPACITY {
+                entries.clear();
+            }
+            entries.insert(
+                key,
+                Receipt {
+                    target: target.clone(),
+                    product,
+                    connection: socket,
+                    expires: now + TTL,
+                },
+            );
+        }
+        (target, state)
+    }
+
+    pub(super) fn invalidate_session(&self, session: &str) {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|key, _| key.session != session);
+    }
+}
+
+// Both records were produced by full discovery. The current store record
+// must still describe the exact same endpoint, profile grant and tab set.
+fn same_binding(old: &TargetRecord, new: &TargetRecord) -> bool {
+    old.quality == BindingQuality::Exact
+        && old.pid == new.pid
+        && old.fingerprint == new.fingerprint
+        && old.window_id == new.window_id
+        && old.native_bounds == new.native_bounds
+        && old.native_title == new.native_title
+        && old.ws_url == new.ws_url
+        && old.endpoint_owner_pid == new.endpoint_owner_pid
+        && old.endpoint_transport == new.endpoint_transport
+        && old.endpoint_access_class == new.endpoint_access_class
+        && old.generation == new.generation
+        && old.transport_session == new.transport_session
+        && old.cdp_target_id == new.cdp_target_id
+        && old.cdp_window_id == new.cdp_window_id
+        && old.tabs.len() == new.tabs.len()
+        && old.tabs.values().zip(new.tabs.values()).all(|(a, b)| {
+            a.cdp_target_id == b.cdp_target_id
+                && a.url == b.url
+                && a.title == b.title
+                && a.active == b.active
+                && a.generation == b.generation
+        })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key() -> RouteCacheKey {
-        RouteCacheKey::new("session", 42, 7, BrowserProduct::GoogleChrome)
-    }
-
-    #[test]
-    fn cold_lookup_becomes_warm_after_receipt() {
-        let cache = RouteCache::with_ttl(Duration::from_secs(5));
-        let now = Instant::now();
-        assert_eq!(cache.lookup(&key(), now), RouteCacheState::Cold);
-        cache.remember(key(), now);
-        assert_eq!(
-            cache.lookup(&key(), now + Duration::from_millis(1)),
-            RouteCacheState::WarmCandidate
-        );
-    }
-
-    #[test]
-    fn expired_receipts_fall_back_to_cold() {
-        let cache = RouteCache::with_ttl(Duration::from_millis(10));
-        let now = Instant::now();
-        cache.remember(key(), now);
-        assert_eq!(
-            cache.lookup(&key(), now + Duration::from_millis(11)),
-            RouteCacheState::Cold
-        );
-    }
-
-    #[test]
-    fn session_cleanup_drops_only_owned_receipts() {
-        let cache = RouteCache::with_ttl(Duration::from_secs(5));
-        let now = Instant::now();
-        cache.remember(key(), now);
-        cache.remember(
-            RouteCacheKey::new("other", 42, 7, BrowserProduct::GoogleChrome),
-            now,
-        );
-        cache.invalidate_session("session");
-        assert_eq!(cache.lookup(&key(), now), RouteCacheState::Cold);
-        assert_eq!(
-            cache.lookup(
-                &RouteCacheKey::new("other", 42, 7, BrowserProduct::GoogleChrome),
-                now
-            ),
-            RouteCacheState::WarmCandidate
-        );
-    }
-
-    #[test]
-    fn cold_and_warm_lookup_benchmark() {
-        let now = Instant::now();
-        let iterations = 10_000u64;
-        let cold_cache = RouteCache::with_ttl(Duration::from_secs(5));
-        let cold_start = Instant::now();
-        for pid in 0..iterations as i64 {
-            let key = RouteCacheKey::new("bench", pid, 7, BrowserProduct::GoogleChrome);
-            if cold_cache.lookup(&key, now) == RouteCacheState::Cold {
-                cold_cache.remember(key, now);
-            }
-        }
-        let cold = cold_start.elapsed();
-
-        let warm_cache = RouteCache::with_ttl(Duration::from_secs(5));
-        for pid in 0..iterations as i64 {
-            warm_cache.remember(
-                RouteCacheKey::new("bench", pid, 7, BrowserProduct::GoogleChrome),
-                now,
-            );
-        }
-        let warm_key = RouteCacheKey::new("bench", 42, 7, BrowserProduct::GoogleChrome);
-        let warm_start = Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(warm_cache.lookup(&warm_key, now));
-        }
-        let warm = warm_start.elapsed();
-        println!(
-            "route_cache_benchmark iterations={iterations} cold_ns={} warm_ns={} cold_avg_ns={} warm_avg_ns={}",
-            cold.as_nanos(),
-            warm.as_nanos(),
-            cold.as_nanos() / iterations as u128,
-            warm.as_nanos() / iterations as u128,
-        );
-    }
-}
+#[path = "route_cache_tests.rs"]
+mod tests;
