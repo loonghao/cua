@@ -52,6 +52,7 @@ use super::platform::{
 use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
 use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
+use super::route_cache::{RouteCache, RouteCacheKey, RouteCacheState};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
     OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
@@ -93,6 +94,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
+    route_cache: RouteCache,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
     weak_self: Weak<Self>,
 }
@@ -855,6 +857,7 @@ impl BrowserEngine {
             protected_resource_ownership,
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
+            route_cache: RouteCache::default(),
             session_end_hook: Mutex::new(None),
             weak_self: weak_self.clone(),
         });
@@ -865,6 +868,7 @@ impl BrowserEngine {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
                     engine.store.remove_session(session_id);
+                    engine.route_cache.invalidate_session(session_id);
                     engine.cleanup_prepared_session(session_id);
                     let ended = engine.existing_profile_grants.end_session(session_id);
                     // A normal session end parks the already-consented socket
@@ -1491,7 +1495,7 @@ impl BrowserEngine {
                 .unwrap_or("")
                 .to_owned();
 
-            let window_geometry = match conn
+            let cdp_window_id = match conn
                 .call(
                     None,
                     "Browser.getWindowForTarget",
@@ -1499,51 +1503,12 @@ impl BrowserEngine {
                 )
                 .await
             {
-                Ok(win) => {
-                    let window_id =
-                        win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                "Browser.getWindowForTarget returned no windowId",
-                            )
-                        })?;
-                    let bounds_v = conn
-                        .call(
-                            None,
-                            "Browser.getWindowBounds",
-                            json!({ "windowId": window_id }),
-                        )
-                        .await
-                        .map_err(|error| {
-                            route_err(
-                                "Browser.getWindowBounds failed while proving the native window",
-                                error,
-                            )
-                        })?;
-                    let b = bounds_v.get("bounds").ok_or_else(|| {
-                        refuse(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            "Browser.getWindowBounds returned no bounds object",
-                        )
-                    })?;
-                    let number = |field: &str| {
-                        b.get(field).and_then(Value::as_f64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("Browser.getWindowBounds returned no numeric {field}"),
-                            )
-                        })
-                    };
-                    Some((
-                        window_id,
-                        Rect::new(
-                            number("left")?,
-                            number("top")?,
-                            number("width")?,
-                            number("height")?,
-                        ),
-                    ))
-                }
+                Ok(win) => Some(win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
+                    refuse(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        "Browser.getWindowForTarget returned no windowId",
+                    )
+                })?),
                 // Electron's browser endpoint can omit this Browser-domain
                 // method entirely. Retain only that explicit unsupported
                 // shape; every transient/vanished-target error fails the
@@ -1564,11 +1529,60 @@ impl BrowserEngine {
             };
             out.push(CdpWindowCandidate {
                 cdp_target_id: target_id,
-                cdp_window_id: window_geometry.map(|(window_id, _)| window_id),
+                cdp_window_id,
                 title,
                 url,
-                bounds: window_geometry.map(|(_, bounds)| bounds),
+                bounds: None,
             });
+        }
+        // Read bounds after discovering every page/window relation so the
+        // geometry is fresh at the end of this proof. The map is scoped to
+        // this invocation; later observations and mutations re-read bounds.
+        let mut window_bounds = HashMap::<i64, Rect>::new();
+        for candidate in &mut out {
+            let Some(window_id) = candidate.cdp_window_id else {
+                continue;
+            };
+            let bounds = if let Some(bounds) = window_bounds.get(&window_id) {
+                *bounds
+            } else {
+                let bounds_v = conn
+                    .call(
+                        None,
+                        "Browser.getWindowBounds",
+                        json!({ "windowId": window_id }),
+                    )
+                    .await
+                    .map_err(|error| {
+                        route_err(
+                            "Browser.getWindowBounds failed while proving the native window",
+                            error,
+                        )
+                    })?;
+                let b = bounds_v.get("bounds").ok_or_else(|| {
+                    refuse(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        "Browser.getWindowBounds returned no bounds object",
+                    )
+                })?;
+                let number = |field: &str| {
+                    b.get(field).and_then(Value::as_f64).ok_or_else(|| {
+                        refuse(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            format!("Browser.getWindowBounds returned no numeric {field}"),
+                        )
+                    })
+                };
+                let bounds = Rect::new(
+                    number("left")?,
+                    number("top")?,
+                    number("width")?,
+                    number("height")?,
+                );
+                window_bounds.insert(window_id, bounds);
+                bounds
+            };
+            candidate.bounds = Some(bounds);
         }
         Ok(out)
     }
@@ -1648,15 +1662,16 @@ impl BrowserEngine {
 
     // ── Binding (get_browser_state, pid + window_id mode) ──────────────
 
-    /// Classify, inspect, discover, correlate — and mint a target
-    /// capability on success. `session` must already be explicit.
+    /// Reuse target and tab IDs only after full correlation in this session.
     pub(crate) async fn bind_native(
         &self,
         session: &str,
         transport_session: Option<&str>,
         pid: i64,
         window_id: u64,
-    ) -> Result<(String, TargetRecord), BrowserRefusal> {
+    ) -> Result<(String, TargetRecord, RouteCacheState), BrowserRefusal> {
+        let cache_key = RouteCacheKey::new(session, pid, window_id);
+        let previous = self.route_cache.take(&cache_key);
         let class = self.platform.classify_browser(pid).await?;
         if !class.is_browser {
             return Err(refuse(
@@ -1817,11 +1832,10 @@ impl BrowserEngine {
             Some(window_id) => c.cdp_window_id == Some(window_id),
             None => c.cdp_target_id == candidate.cdp_target_id,
         }) {
-            let tab_id = self.store.mint_tab_id();
             tabs.insert(
-                tab_id.clone(),
+                c.cdp_target_id.clone(),
                 TabRecord {
-                    tab_id,
+                    tab_id: String::new(),
                     cdp_target_id: c.cdp_target_id.clone(),
                     title: c.title.clone(),
                     url: c.url.clone(),
@@ -1853,9 +1867,16 @@ impl BrowserEngine {
             quality,
             tabs,
         };
-        let target_id = self.store.mint_target(session, record.clone());
+        let (target_id, route_cache_state) = self.route_cache.bind(
+            &self.store,
+            cache_key,
+            previous,
+            class.product_kind,
+            &conn,
+            record,
+        );
         let record = self.store.get_target(session, &target_id)?;
-        Ok((target_id, record))
+        Ok((target_id, record, route_cache_state))
     }
 
     pub(crate) async fn native_window_checked(

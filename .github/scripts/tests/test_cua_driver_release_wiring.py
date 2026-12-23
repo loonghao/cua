@@ -749,6 +749,7 @@ fi
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
+        self.assertIn("browser_activate_tab", expected["baseTools"])
         self.assertEqual(
             expected["packedTools"], ["apps", "browser", "computer", "recording"]
         )

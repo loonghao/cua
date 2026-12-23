@@ -24,7 +24,18 @@ public partial class App : Application
         Window window = string.IsNullOrWhiteSpace(taskState)
             ? new MainWindow()
             : new TaskWindow(taskState, TaskWindow.DensityFromEnvironment());
+        var activeDocument = CommandLineValue(e.Args, "--file");
+        if (window is MainWindow && !string.IsNullOrEmpty(activeDocument))
+        {
+            window.Title = $"{window.Title} [active_document={activeDocument}]";
+        }
         MainWindow = window;
         window.Show();
+    }
+
+    private static string? CommandLineValue(string[] arguments, string name)
+    {
+        var index = Array.IndexOf(arguments, name);
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
     }
 }
