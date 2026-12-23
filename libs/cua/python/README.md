@@ -96,3 +96,36 @@ scripts/build-test-fixtures.sh
 node scripts/stage-uniffi-library.mjs          # copies the library here
 cd python && uv run --with pytest pytest -q    # smoke tests against fixtures
 ```
+
+## Background tasks on existing local sandboxes
+
+Use `cua.background.BackgroundSession` when a task already has permission
+to use specific local sandboxes. Pass a connected SDK client and your
+task's policy check. Discovery never provisions or resumes a machine.
+
+```python
+from cua.background import BackgroundSession, RoutePreferences
+
+async def build(client, approved_ids, authorize, command, private_dir):
+    preferences = RoutePreferences(private_dir, "build-workspace")
+    session = BackgroundSession(client, approved_ids, authorize, preferences=preferences)
+    try:
+        receipt = await session.probe("build")
+        if receipt.state == "available":
+            return await session.run("build", command)
+        raise RuntimeError(receipt.reason)
+    finally:
+        session.close()
+```
+
+Use qualified IDs such as `local:builder` and a `cua.SpacesdCommand`.
+`authorize(task, sandbox_id, command)` must return `True` synchronously
+before dispatch. The router never sends an uncertain command twice.
+Call `session.invalidate()` after a policy or provider change. The caller
+owns the client, the workspace scope and the lifetime of the task.
+
+Preferences record only the machine kind per task and expire in seven days.
+Use `preferences.prefer("build", "vm")` to select among approved machines
+or `preferences.forget("build")` to clear that choice. Omit preferences
+for a memory-only session. Browser profiles and host applications require
+their own exact bindings and cannot be routed to this command API.

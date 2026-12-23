@@ -802,9 +802,11 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
 
     docs_img = changes.touches(r"^(docs/|skills/|README\.md$|libs/.*README\.md$|libs/cua/crates/cua-image/src/(canonical|resolve)\.rs$|scripts/images/(check-docs-image-refs|doctor_ledger)\.py$|scripts/images/docs-image-refs-baseline\.json$)")
     if docs_img:
+        # Only the publisher of ghcr.io/trycua writes the image reports.
+        # A fork's copy of the ledger can lag behind the tags in the registry.
         c = Check("docs-image-refs", "docs image refs have passing doctor reports",
                   f'set -e; l="$(mktemp -d)"; trap \'rm -rf "$l"\' EXIT; '
-                  f'git fetch -q origin image-doctor-ledger 2>/dev/null && git archive FETCH_HEAD | tar -x -C "$l" || true; '
+                  f'git fetch -q --no-tags https://github.com/trycua/cua.git refs/heads/image-doctor-ledger; git archive FETCH_HEAD | tar -x -C "$l"; '
                   f'b="$l/.base.json"; args=(--ledger "$l"); git show {changes.base}:scripts/images/docs-image-refs-baseline.json > "$b" 2>/dev/null && args+=(--baseline-base "$b"); '
                   f'python3 scripts/images/check-docs-image-refs.py "${{args[@]}}"',
                   tools=("crane",), hint="install crane: brew install crane")
@@ -1275,8 +1277,12 @@ def print_result(r: Result) -> None:
             print(f"        {color('fix:', '1')} {f}")
         if not fixes and r.check.hint:
             print(f"        {color('fix:', '1')} {r.check.hint}")
-        rel = os.path.relpath(r.log, ROOT)
-        print(f"        log: {rel if not rel.startswith('..') else r.log}")
+        # Linked Windows worktrees may keep Git's log directory on another drive.
+        try:
+            location = Path(r.log).relative_to(ROOT)
+        except ValueError:
+            location = r.log
+        print(f"        log: {location}")
     if r.status == "fixed":
         print(f"        {r.detail}")
 
