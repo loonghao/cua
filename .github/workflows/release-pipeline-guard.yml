@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   guard:
+    if: github.repository == 'trycua/cua'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
