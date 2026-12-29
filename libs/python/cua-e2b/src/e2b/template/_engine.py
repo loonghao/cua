@@ -73,6 +73,8 @@ logger = logging.getLogger("e2b")
 T = TypeVar("T")
 
 PROFILE = "/etc/profile.d/cua-e2b-template.sh"
+# The sed script that deletes the WORKDIR rules of a profile.
+_WORKDIR_RULES = shlex.quote(r'/^\[ "\$PWD" = "\$HOME" \] && cd /d')
 READY_TIMEOUT_S = 300
 DEFAULT_TAG = "default"
 UPLOAD_SCHEME = "cua-build://"
@@ -511,15 +513,19 @@ def _archive_placements(
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         members = tar.getmembers()
         names = {m.name.rstrip("/") for m in members if m.isdir()}
-        tops = [m for m in members if posixpath.dirname(m.name.rstrip("/")) not in names]
+        # The member "." is the context itself, and every other one is below it.
+        tops = [m for m in members if m.name.rstrip("/") == "."] or [
+            m for m in members if posixpath.dirname(m.name.rstrip("/")) not in names
+        ]
         as_dir = dest.endswith("/") or len(tops) > 1 or any(m.isdir() for m in tops)
         root = dest.rstrip("/") or "/"
         out = []
         for top in tops:
             top_name = top.name.rstrip("/")
-            under = [m for m in members if m.name == top.name or m.name.startswith(top_name + "/")]
+            below = "" if top_name == "." else top_name + "/"
+            under = [m for m in members if m is top or m.name.startswith(below)]
             for m in under:
-                rel = m.name[len(top_name) :].lstrip("/")
+                rel = "" if m is top else m.name[len(below) :]
                 if top.isdir():
                     target = root if not rel else posixpath.join(root, rel)
                 elif as_dir:
@@ -573,6 +579,19 @@ async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str
             )
 
 
+async def _evaluate_env(sb, value: str, envs: Dict[str, str]) -> str:
+    """An ENV value with its `$VAR` references replaced from the guest's root
+    environment and the ENV steps before it, as e2b's build service does.
+    Nothing in it is run as a command."""
+    if "$" not in value:
+        return value
+    quoted = value
+    for special in ("\\", '"', "`", "$("):
+        quoted = quoted.replace(special, "\\" + special)
+    out = await sb.commands.run(f'printf %s "{quoted}"', user="root", envs=envs, timeout=60)
+    return out.stdout
+
+
 async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
     from e2b.sandbox_async.main import AsyncSandbox
 
@@ -603,14 +622,18 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
         envs: Dict[str, str] = {}
         cwd: Optional[str] = None
         user: Optional[str] = None
-        await sb.commands.run(f"sudo rm -f {PROFILE}", timeout=60)
+        if spec.get("fromTemplate") is None:  # else the ENV and WORKDIR of the parent stay
+            await sb.commands.run(f"sudo rm -f {PROFILE}", timeout=60)
         for i, step in enumerate(steps, 1):
             kind = InstructionType(step["type"])
             args = step["args"]
             log("info", f"step {i}/{len(steps)}: {kind.value}")
             try:
                 if kind == InstructionType.ENV:
-                    pairs = dict(zip(args[0::2], args[1::2]))
+                    # Values see the steps before this one, not each other.
+                    pairs = {
+                        k: await _evaluate_env(sb, v, envs) for k, v in zip(args[0::2], args[1::2])
+                    }
                     envs.update(pairs)
                     lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs.items())
                     await sb.commands.run(
@@ -641,6 +664,12 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
 
         if cwd:
             rule = f'[ "$PWD" = "$HOME" ] && cd {shlex.quote(cwd)}\n'
+            if spec.get("fromTemplate") is not None:
+                # The rule of the parent template would run first and win.
+                await sb.commands.run(
+                    f"if [ -f {PROFILE} ]; then sudo sed -i {_WORKDIR_RULES} {PROFILE}; fi",
+                    timeout=60,
+                )
             await sb.commands.run(
                 f"printf %s {shlex.quote(rule)} | sudo tee -a {PROFILE} >/dev/null", timeout=60
             )

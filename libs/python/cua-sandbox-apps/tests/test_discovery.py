@@ -81,6 +81,54 @@ def test_a_half_written_line_does_not_stop_the_next_step(tmp_path):
 # -- search --------------------------------------------------------------------
 
 
+def _half_written(path):
+    path.write_text('{"name": "Old"}\n{"name": "Bro', encoding="utf-8")
+    return path
+
+
+def _names(path):
+    return [entry["name"] for entry in onet.read_jsonl(path)]
+
+
+def test_a_record_after_a_half_written_line_is_kept(tmp_path):
+    path = _half_written(tmp_path / "records.jsonl")
+    onet.write_jsonl([{"name": "New"}], path)
+    onet.write_jsonl([{"name": "Newer"}], path)
+    assert _names(path) == ["Old", "New", "Newer"]
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 4  # no blank lines
+
+
+def test_an_app_submitted_after_a_half_written_line_is_kept(tmp_path):
+    catalog = _half_written(tmp_path / "catalog.jsonl")
+    _submit(catalog, "New")
+    assert _names(catalog) == ["Old", "New"]
+
+
+def test_an_enriched_app_after_a_half_written_line_is_kept(tmp_path):
+    pytest.importorskip("claude_agent_sdk")
+    from cua_sandbox_apps.discovery import enrich
+
+    path = _half_written(tmp_path / "enriched.jsonl")
+    submit = enrich._make_submit_tool(path, [])
+    asyncio.run(submit.handler({"entry": {"name": "New"}}))
+    assert _names(path) == ["Old", "New"]
+
+
+@pytest.mark.parametrize("searxng_url", [None, "http://127.0.0.1:9"])
+def test_a_search_after_a_half_written_line_is_kept(monkeypatch, tmp_path, searxng_url):
+    if searxng_url:
+        pytest.importorskip("aiohttp")
+
+    async def search(entry, *args, **kwargs):
+        return {**entry, "_search_results": {"q": [{}]}}
+
+    monkeypatch.setattr(batch_enrich, "_search_one", search)
+    apps, path = tmp_path / "apps.jsonl", _half_written(tmp_path / "searched.jsonl")
+    onet.write_jsonl([{"name": "New"}], apps)
+    asyncio.run(batch_enrich.run_search(apps, path, searxng_url=searxng_url))
+    assert _names(path) == ["Old", "New"]
+
+
 def test_the_search_key_does_not_follow_a_redirect(monkeypatch):
     aiohttp = pytest.importorskip("aiohttp")
     from aiohttp import web
@@ -156,8 +204,9 @@ def fetch(monkeypatch, tmp_path):
         )
         monkeypatch.setattr(batch_enrich.time, "sleep", lambda seconds: None)
         output = tmp_path / "enriched.jsonl"
+        before = len(onet.read_jsonl(output))
         count = batch_enrich.fetch_results("arn", output)
-        names = [entry["name"] for entry in onet.read_jsonl(output)]
+        names = [entry["name"] for entry in onet.read_jsonl(output)][before:]
         assert count == len(names)
         return names
 
@@ -187,6 +236,17 @@ def test_unusable_answers_do_not_stop_the_fetch(fetch):
         _line('```json\n{"name": "App"}\n```'),
     ]
     assert fetch({"records.jsonl": "\n".join(lines)}) == ["App"]
+
+
+def test_a_unicode_line_separator_does_not_split_a_record(fetch):
+    raw = _line('{"name": "App"}').replace("{", '{"note": "a\u2028b\x85c", ', 1)
+    assert fetch({"records.jsonl": raw + "\r\n" + _line('{"name": "Two"}')}) == ["App", "Two"]
+
+
+def test_results_after_a_half_written_line_are_kept(fetch, tmp_path):
+    _half_written(tmp_path / "enriched.jsonl")
+    assert fetch({"records.jsonl": _line('{"name": "App"}')}) == ["App"]
+    assert _names(tmp_path / "enriched.jsonl") == ["Old", "App"]
 
 
 @pytest.mark.parametrize("status", ["Failed", "Stopped", "Expired"])
@@ -252,3 +312,41 @@ def test_verify_exits_with_the_result(tmp_path, test, exit_code):
         (tmp_path / "app/linux/test_install.py").write_text(test, encoding="utf-8")
     result = CliRunner().invoke(cli, ["verify", "app", "--apps-dir", str(tmp_path)])
     assert result.exit_code == exit_code, result.output
+
+
+# -- clean-up of the catalog -----------------------------------------------------
+
+
+def _deduplicated(tmp_path, *names):
+    pytest.importorskip("thefuzz")
+    from cua_sandbox_apps.discovery.dedup import deduplicate
+
+    source, target = tmp_path / "in.jsonl", tmp_path / "out.jsonl"
+    source.write_text("".join(json.dumps({"name": name}) + "\n" for name in names))
+    count = deduplicate(source, target)
+    kept = [json.loads(line)["name"] for line in target.read_text().splitlines()]
+    assert count == len(kept)
+    return kept
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("Notepad", "Notepad++"), ("C", "C++", "C#"), ("2048", "360", "1942")],
+    ids=["plus", "languages", "numbers"],
+)
+def test_different_apps_are_not_merged(tmp_path, names):
+    assert _deduplicated(tmp_path, *names) == list(names)
+
+
+def test_versions_and_suffixes_of_one_app_are_merged(tmp_path):
+    assert _deduplicated(tmp_path, "Blender", "blender 4.2", "Blender App") == ["Blender"]
+    assert _deduplicated(tmp_path, "Notepad++", "notepad++ 8.6") == ["Notepad++"]
+
+
+def test_a_search_result_without_a_text_does_not_stop_the_batch():
+    results = [{"title": None, "body": None}, {"title": "Site", "body": "About"}]
+    record = batch_enrich._make_batch_record(
+        {"name": "App", "_search_results": {"q": results}}, "m"
+    )
+    prompt = record["modelInput"]["messages"][0]["content"]
+    assert "Site: About" in prompt and "None" not in prompt
