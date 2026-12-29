@@ -57,6 +57,7 @@ from cua_sandbox.runtime._twa_manifest import (
     validate_twa_manifest,
 )
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
+from cua_sandbox.transport._adb import GUEST_ENV, with_image_env
 
 logger = logging.getLogger(__name__)
 
@@ -427,10 +428,7 @@ def _reusable_avd(name: str, env: dict) -> bool:
     """
     directory = _avd_dir(name)
     if sandbox_state._state_path(name).exists():
-        raise RuntimeError(
-            f"A sandbox named {name!r} already exists; delete it first with "
-            f"Sandbox.delete({name!r}), or use another name"
-        )
+        raise sandbox_state.name_taken(name)
     if not any(os.path.lexists(p) for p in (directory, directory.with_suffix(".ini"))):
         return False
     if not _owns_avd(name):
@@ -825,7 +823,7 @@ class AndroidEmulatorRuntime(Runtime):
                     "Setting the environment variables",
                     "push",
                     str(exports),
-                    "/data/local/tmp/.cua_env",
+                    GUEST_ENV,
                     timeout=10,
                 )
 
@@ -880,7 +878,8 @@ class AndroidEmulatorRuntime(Runtime):
             elif lt == "run":
                 cmd = layer["command"]
                 logger.info(f"Running: {cmd}")
-                run_adb(f"The run step {cmd!r}", "shell", cmd, timeout=60)
+                # With the image's env, as later commands of the sandbox have it.
+                run_adb(f"The run step {cmd!r}", "shell", with_image_env(cmd), timeout=60)
             else:
                 raise ValueError(f"{lt} is not supported on the Android emulator")
 

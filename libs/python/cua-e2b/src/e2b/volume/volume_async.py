@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import IO, AsyncIterator, List, Optional, Union
+from typing import IO, AsyncIterator, Callable, List, Optional, Union
 
 from e2b._backend import get_backend
 from e2b.connection_config import ClientFactory, HttpVersion, ProxyTypes
@@ -243,19 +243,38 @@ class AsyncVolume(ClientFactory):
                 raise _not_found(path) from e
             raise VolumeException(str(e)) from e
 
-    async def _meta(self) -> dict:
+    async def _read_marker(self):
         s = await _client()
         try:
-            f = await s.volume_read(self._key(MARKER), None, None)
+            return await s.volume_read(self._key(MARKER), None, None)
         except Exception as e:  # noqa: BLE001
             if _is_missing(e):
                 raise VolumeNotFoundException(f"Volume {self._volume_id} not found") from e
             raise VolumeException(str(e)) from e
-        return json.loads(bytes(f.content) or b"{}")
 
-    async def _save_meta(self, meta: dict) -> None:
+    async def _meta(self) -> dict:
+        return json.loads(bytes((await self._read_marker()).content) or b"{}")
+
+    async def _edit_meta(self, change: Callable[[dict], bool]) -> None:
+        """Applies `change` to the kept metadata and saves it when it returns
+        True. A write by someone else in between is not overwritten: `change`
+        is applied again to what that one saved."""
         s = await _client()
-        await s.volume_write(self._key(MARKER), json.dumps(meta).encode(), None, False, None)
+        marker = await self._read_marker()
+        while True:
+            meta = json.loads(bytes(marker.content) or b"{}")
+            if not change(meta.setdefault("meta", {})):
+                return
+            try:
+                await s.volume_write(
+                    self._key(MARKER), json.dumps(meta).encode(), marker.etag, False, None
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                latest = await self._read_marker()
+                if latest.etag == marker.etag:  # not a conflict
+                    raise VolumeException(str(e)) from e
+                marker = latest
 
     async def _row(self, path: str):
         """The listing row of `path` (None: the volume root or missing)."""
@@ -319,9 +338,12 @@ class AsyncVolume(ClientFactory):
         given.update(times)
         if not given:
             return
-        meta = await self._meta()
-        meta.setdefault("meta", {}).setdefault(_norm(path), {}).update(given)
-        await self._save_meta(meta)
+
+        def change(entries: dict) -> bool:
+            entries.setdefault(_norm(path), {}).update(given)
+            return True
+
+        await self._edit_meta(change)
 
     async def _require_parent(self, path: str, force: Optional[bool]) -> None:
         """A write needs its parent directory unless `force` creates it."""
@@ -329,6 +351,14 @@ class AsyncVolume(ClientFactory):
         if force or await self._is_dir(parent):
             return
         raise _not_found(path)
+
+    async def _refuse_below_file(self, p: str) -> None:
+        """Nothing can sit below a file."""
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            above = await self._row("/".join(parts[:i]))
+            if above is not None and not above.folder:
+                raise VolumeException(f"Path /{'/'.join(parts[:i])} is a file, not a directory")
 
     # ── directories and files ──────────────────────────────────────────────
 
@@ -393,6 +423,7 @@ class AsyncVolume(ClientFactory):
             raise VolumeException(f"Path {path} already exists and is a file")
         if row is None:
             await self._require_parent(path, force)
+            await self._refuse_below_file(p)
             s = await _client()
             await s.volume_write(self._key(f"{p}/{DIR_MARKER}"), b"", None, False, None)
             await self._record(p, uid, gid, mode, ctime_ms=_now_ms(), mtime_ms=_now_ms())
@@ -514,12 +545,7 @@ class AsyncVolume(ClientFactory):
         await self._require_parent(path, force)
         if await self._is_dir(p):
             raise VolumeException(f"Path {path} is a directory")
-        # A file cannot sit below another file.
-        parts = p.split("/")
-        for i in range(1, len(parts)):
-            above = await self._row("/".join(parts[:i]))
-            if above is not None and not above.folder:
-                raise VolumeException(f"Path /{'/'.join(parts[:i])} is a file, not a directory")
+        await self._refuse_below_file(p)
         s = await _client()
         obj = await s.volume_write(self._key(p), raw, None, False, None)
         await self._record(p, uid, gid, mode)
@@ -541,12 +567,14 @@ class AsyncVolume(ClientFactory):
             await self._remove_tree(p)
         else:
             await (await _client()).volume_delete(row.path, None, None)
-        meta = await self._meta()
-        gone = [k for k in meta.get("meta", {}) if k == p or k.startswith(p + "/")]
-        for k in gone:
-            meta["meta"].pop(k)
-        if gone:
-            await self._save_meta(meta)
+
+        def forget(entries: dict) -> bool:
+            gone = [k for k in entries if k == p or k.startswith(p + "/")]
+            for k in gone:
+                del entries[k]
+            return bool(gone)
+
+        await self._edit_meta(forget)
 
 
 __all__ = ["AsyncVolume", "mount_source"]
