@@ -75,7 +75,35 @@ pub struct DesktopJournal {
     /// Moments the target window sat above the foreground window while the
     /// action ran, even if it was back below by the end. A raise that is put
     /// back a frame later is still on the user's screen.
-    pub transient_raises: Vec<String>,
+    pub transient_raises: Vec<TransientRaise>,
+}
+
+/// One stretch during which the target window sat above the foreground window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransientRaise {
+    /// When the sampler first saw the window above.
+    pub began: std::time::Instant,
+    /// How long it stayed above, as sampled (resolution: the sampling period,
+    /// a few milliseconds plus the window-list read).
+    pub held: Duration,
+    /// It was still above when sampling stopped: the raise was never put back.
+    pub persisted: bool,
+}
+
+impl TransientRaise {
+    #[cfg(test)]
+    fn lasting(held: Duration) -> Self {
+        Self {
+            began: std::time::Instant::now(),
+            held,
+            persisted: false,
+        }
+    }
+
+    /// Whether this raise ends before `allowed`: a single-frame flash.
+    fn within(&self, allowed: Duration) -> bool {
+        !self.persisted && self.held <= allowed
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,6 +176,7 @@ pub struct DesktopObserver<B> {
     backend: B,
     target: TargetWindow,
     settle: Duration,
+    raise_allowance: Duration,
 }
 
 impl<B: ObserverBackend> DesktopObserver<B> {
@@ -156,7 +185,18 @@ impl<B: ObserverBackend> DesktopObserver<B> {
             backend,
             target,
             settle: Duration::from_millis(150),
+            raise_allowance: Duration::ZERO,
         }
+    }
+
+    /// Tolerate a raise of the target that is put back within `allowance`
+    /// (a SwiftUI menu button opened in the background raises its window for
+    /// a frame before the key-focus guard restores it). Zero, the default,
+    /// tolerates none; a raise that lasts longer, or is never put back, still
+    /// fails the z-order oracle.
+    pub fn with_raise_allowance(mut self, allowance: Duration) -> Self {
+        self.raise_allowance = allowance;
+        self
     }
 
     pub fn with_settle(mut self, settle: Duration) -> Self {
@@ -182,23 +222,61 @@ impl<B: ObserverBackend> DesktopObserver<B> {
         }
         let journal = self.backend.drain_journal()?;
         let after = self.backend.snapshot(self.target)?;
-        let delta = evaluate(
+        let delta = evaluate_with(
             self.backend.capabilities(),
             requested,
             before,
             after,
             journal,
+            self.raise_allowance,
         );
         Ok((result, delta))
     }
 }
 
+/// Print what was measured, and say whether any raise is not a single-frame
+/// flash within `allowance`.
+fn report_raises(raises: &[TransientRaise], allowance: Duration) -> bool {
+    for raise in raises {
+        eprintln!(
+            "[testkit] z-order: target above the foreground window for {:?}{} (allowed {:?})",
+            raise.held,
+            if raise.persisted {
+                ", never put back"
+            } else {
+                ""
+            },
+            allowance
+        );
+    }
+    raises.iter().any(|raise| !raise.within(allowance))
+}
+
+#[cfg(test)]
 fn evaluate(
     capabilities: ObserverCapabilities,
     requested: &[OracleKind],
     before: DesktopSnapshot,
     after: DesktopSnapshot,
     journal: DesktopJournal,
+) -> ObservationDelta {
+    evaluate_with(
+        capabilities,
+        requested,
+        before,
+        after,
+        journal,
+        Duration::ZERO,
+    )
+}
+
+fn evaluate_with(
+    capabilities: ObserverCapabilities,
+    requested: &[OracleKind],
+    before: DesktopSnapshot,
+    after: DesktopSnapshot,
+    journal: DesktopJournal,
+    raise_allowance: Duration,
 ) -> ObservationDelta {
     let mut passed = Vec::new();
     let mut unsupported = Vec::new();
@@ -231,10 +309,19 @@ fn evaluate(
                 }
             }
             OracleKind::ZOrder => match (before.target_z.rank(), after.target_z.rank()) {
-                _ if !journal.transient_raises.is_empty() => Some(format!(
-                    "target rose above the foreground window during the action: {:?}",
-                    journal.transient_raises
-                )),
+                _ if !journal.transient_raises.is_empty()
+                    && report_raises(&journal.transient_raises, raise_allowance) =>
+                {
+                    Some(format!(
+                        "target rose above the foreground window during the action for longer \
+                         than the {raise_allowance:?} allowed: {:?}",
+                        journal
+                            .transient_raises
+                            .iter()
+                            .map(|raise| (raise.held, raise.persisted))
+                            .collect::<Vec<_>>()
+                    ))
+                }
                 (Some(before_rank), Some(after_rank)) if after_rank <= before_rank => None,
                 (Some(_), Some(_)) => Some(format!(
                     "target rose from {:?} to {:?}",
@@ -589,7 +676,7 @@ pub mod macos {
     pub struct MacosObserver {
         stop: Arc<AtomicBool>,
         events: Arc<Mutex<Vec<FocusEvent>>>,
-        raises: Arc<Mutex<Vec<String>>>,
+        raises: Arc<Mutex<Vec<super::TransientRaise>>>,
         target: Option<TargetWindow>,
         sampler: Option<JoinHandle<()>>,
     }
@@ -697,9 +784,8 @@ pub mod macos {
                 })
             });
             self.sampler = Some(std::thread::spawn(move || {
-                let started = std::time::Instant::now();
                 let mut previous = frontmost_pid();
-                let mut raised = false;
+                let mut raised_since: Option<std::time::Instant> = None;
                 while !stop.load(Ordering::Acquire) {
                     let current = frontmost_pid();
                     if current != previous {
@@ -713,16 +799,32 @@ pub mod macos {
                         let above =
                             target_above_front(&window_rows(), target.native_id, front as u32)
                                 == Some(true);
-                        if above && !raised {
-                            raises.lock().expect("raise journal lock").push(format!(
-                                "window {} above pid {front} at +{} ms",
-                                target.native_id,
-                                started.elapsed().as_millis()
-                            ));
+                        match (above, raised_since) {
+                            (true, None) => raised_since = Some(std::time::Instant::now()),
+                            (false, Some(began)) => {
+                                raises.lock().expect("raise journal lock").push(
+                                    super::TransientRaise {
+                                        began,
+                                        held: began.elapsed(),
+                                        persisted: false,
+                                    },
+                                );
+                                raised_since = None;
+                            }
+                            _ => {}
                         }
-                        raised = above;
                     }
                     std::thread::sleep(Duration::from_millis(2));
+                }
+                if let Some(began) = raised_since {
+                    raises
+                        .lock()
+                        .expect("raise journal lock")
+                        .push(super::TransientRaise {
+                            began,
+                            held: began.elapsed(),
+                            persisted: true,
+                        });
                 }
             }));
             Ok(())
@@ -1024,6 +1126,7 @@ pub mod linux {
         Hyprland,
         Niri,
         Gnome,
+        Kwin,
         CuaCompositor,
         Missing,
     }
@@ -1068,6 +1171,8 @@ pub mod linux {
                     }
                 } else if gnome_windows().is_ok() {
                     SessionKind::Gnome
+                } else if kwin_windows().is_ok() {
+                    SessionKind::Kwin
                 } else {
                     SessionKind::Missing
                 }
@@ -1110,6 +1215,7 @@ pub mod linux {
                 SessionKind::Sway
                 | SessionKind::Niri
                 | SessionKind::Gnome
+                | SessionKind::Kwin
                 | SessionKind::CuaCompositor => ObserverCapabilities {
                     focus: true,
                     z_order: true,
@@ -1129,7 +1235,8 @@ pub mod linux {
                 SessionKind::Sway => sway_snapshot(target),
                 SessionKind::Hyprland => super::hyprland::snapshot(target),
                 SessionKind::Niri => super::niri::snapshot(target),
-                SessionKind::Gnome => gnome_snapshot(target),
+                SessionKind::Gnome => Ok(helper_snapshot(&gnome_windows()?, target)),
+                SessionKind::Kwin => Ok(helper_snapshot(&kwin_windows()?, target)),
                 SessionKind::CuaCompositor => cua_compositor_snapshot(target),
                 SessionKind::Missing => Ok(DesktopSnapshot {
                     foreground: None,
@@ -1172,7 +1279,8 @@ pub mod linux {
                     SessionKind::Sway => sway_focus_identity(),
                     SessionKind::Hyprland => super::hyprland::focus_identity(),
                     SessionKind::Niri => super::niri::focus_identity(),
-                    SessionKind::Gnome => gnome_focus_identity(),
+                    SessionKind::Gnome => gnome_windows().map(|w| helper_focus_identity(&w)),
+                    SessionKind::Kwin => kwin_windows().map(|w| helper_focus_identity(&w)),
                     SessionKind::CuaCompositor => cua_compositor_focus_identity(),
                     SessionKind::Missing => Ok(None),
                 };
@@ -1409,8 +1517,10 @@ pub mod linux {
         Ok(cua_compositor_state(0)?.focused_pid)
     }
 
+    /// A window as the compositor's own Cua helper reports it: the GNOME Shell
+    /// extension's fields, which [`KwinWindow`] maps onto.
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-    struct GnomeWindow {
+    struct HelperWindow {
         id: u64,
         pid: u32,
         title: String,
@@ -1424,38 +1534,81 @@ pub mod linux {
         stacking: u64,
     }
 
-    fn gnome_windows() -> Result<Vec<GnomeWindow>, ObserverError> {
+    /// A window record of the KWin helper's `GetWindows`.
+    #[derive(Deserialize)]
+    struct KwinWindow {
+        token: u64,
+        pid: u32,
+        title: String,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        active: bool,
+        minimized: bool,
+        /// Negative while the window is not in KWin's stacking order.
+        stacking: i64,
+    }
+
+    impl From<KwinWindow> for HelperWindow {
+        fn from(window: KwinWindow) -> Self {
+            Self {
+                id: window.token,
+                pid: window.pid,
+                title: window.title,
+                x: window.x,
+                y: window.y,
+                w: window.w,
+                h: window.h,
+                focused: window.active,
+                minimized: window.minimized,
+                visible: !window.minimized && window.stacking >= 0,
+                stacking: u64::try_from(window.stacking).unwrap_or(0),
+            }
+        }
+    }
+
+    fn gnome_windows() -> Result<Vec<HelperWindow>, ObserverError> {
+        helper_json(&helper_call("org.cua.WinRects", "GetRects")?)
+    }
+
+    fn kwin_windows() -> Result<Vec<HelperWindow>, ObserverError> {
+        kwin_windows_from(&helper_call("org.cua.KWinTarget", "GetWindows")?)
+    }
+
+    fn kwin_windows_from(raw: &str) -> Result<Vec<HelperWindow>, ObserverError> {
+        let windows: Vec<KwinWindow> = helper_json(raw)?;
+        Ok(windows.into_iter().map(HelperWindow::from).collect())
+    }
+
+    /// Call `method` of the compositor helper `name`, whose object path and
+    /// interface follow its bus name.
+    fn helper_call(name: &str, method: &str) -> Result<String, ObserverError> {
         let mut child = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.cua.WinRects",
-                "--object-path",
-                "/org/cua/WinRects",
-                "--method",
-                "org.cua.WinRects.GetRects",
-            ])
+            .args(["call", "--session", "--dest", name, "--object-path"])
+            .arg(format!("/{}", name.replace('.', "/")))
+            .arg("--method")
+            .arg(format!("{name}.{method}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| ObserverError::new(format!("gdbus GetRects failed: {error}")))?;
+            .map_err(|error| ObserverError::new(format!("gdbus {method} failed: {error}")))?;
         let deadline = std::time::Instant::now() + Duration::from_millis(800);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => {
                     let output = child.wait_with_output().map_err(|error| {
-                        ObserverError::new(format!("gdbus GetRects output failed: {error}"))
+                        ObserverError::new(format!("gdbus {method} output failed: {error}"))
                     })?;
                     if !output.status.success() {
                         return Err(ObserverError::new(format!(
-                            "gdbus GetRects exited with {}: {}",
+                            "gdbus {method} exited with {}: {}",
                             output.status,
                             String::from_utf8_lossy(&output.stderr)
                         )));
                     }
-                    return parse_gnome_windows(&String::from_utf8_lossy(&output.stdout));
+                    return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(15))
@@ -1463,32 +1616,33 @@ pub mod linux {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(ObserverError::new("gdbus GetRects timed out"));
+                    return Err(ObserverError::new(format!("gdbus {method} timed out")));
                 }
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(ObserverError::new(format!(
-                        "gdbus GetRects wait failed: {error}"
+                        "gdbus {method} wait failed: {error}"
                     )));
                 }
             }
         }
     }
 
-    fn parse_gnome_windows(raw: &str) -> Result<Vec<GnomeWindow>, ObserverError> {
+    /// The JSON array inside gdbus's `('…',)` reply.
+    fn helper_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<Vec<T>, ObserverError> {
         let start = raw
             .find('[')
-            .ok_or_else(|| ObserverError::new("GetRects response had no JSON array"))?;
+            .ok_or_else(|| ObserverError::new("helper response had no JSON array"))?;
         let end = raw
             .rfind(']')
             .filter(|end| *end >= start)
-            .ok_or_else(|| ObserverError::new("GetRects response had no complete JSON array"))?;
+            .ok_or_else(|| ObserverError::new("helper response had no complete JSON array"))?;
         serde_json::from_str(&raw[start..=end])
-            .map_err(|error| ObserverError::new(format!("invalid GetRects JSON: {error}")))
+            .map_err(|error| ObserverError::new(format!("invalid helper JSON: {error}")))
     }
 
-    fn gnome_target(windows: &[GnomeWindow], target: TargetWindow) -> Option<&GnomeWindow> {
+    fn helper_target(windows: &[HelperWindow], target: TargetWindow) -> Option<&HelperWindow> {
         let matching = windows.iter().filter(|window| window.pid == target.pid);
         matching
             .clone()
@@ -1496,7 +1650,7 @@ pub mod linux {
             .or_else(|| matching.max_by_key(|window| window.stacking))
     }
 
-    fn fully_covers(cover: &GnomeWindow, target: &GnomeWindow) -> bool {
+    fn fully_covers(cover: &HelperWindow, target: &HelperWindow) -> bool {
         let valid_rects = target.w > 0 && target.h > 0 && cover.w > 0 && cover.h > 0;
         let covers_declared_frame = cover.x <= target.x
             && cover.y <= target.y
@@ -1512,8 +1666,8 @@ pub mod linux {
         valid_rects && (covers_declared_frame || test_sentinel_covers_visible_frame)
     }
 
-    fn classify_gnome_target(windows: &[GnomeWindow], target: TargetWindow) -> TargetZ {
-        let Some(target) = gnome_target(windows, target) else {
+    fn classify_helper_target(windows: &[HelperWindow], target: TargetWindow) -> TargetZ {
+        let Some(target) = helper_target(windows, target) else {
             return TargetZ::NotFound;
         };
         if target.focused {
@@ -1532,26 +1686,21 @@ pub mod linux {
         }
     }
 
-    fn gnome_focus_identity_from(windows: &[GnomeWindow]) -> Option<u64> {
+    fn helper_focus_identity(windows: &[HelperWindow]) -> Option<u64> {
         windows
             .iter()
             .find(|window| window.focused)
             .map(|window| window.id)
     }
 
-    fn gnome_snapshot(target: TargetWindow) -> Result<DesktopSnapshot, ObserverError> {
-        let windows = gnome_windows()?;
-        let focused = gnome_focus_identity_from(&windows);
-        Ok(DesktopSnapshot {
+    fn helper_snapshot(windows: &[HelperWindow], target: TargetWindow) -> DesktopSnapshot {
+        let focused = helper_focus_identity(windows);
+        DesktopSnapshot {
             foreground: focused,
             input_focus: focused,
-            target_z: classify_gnome_target(&windows, target),
+            target_z: classify_helper_target(windows, target),
             cursor_pos: None,
-        })
-    }
-
-    fn gnome_focus_identity() -> Result<Option<u64>, ObserverError> {
-        Ok(gnome_focus_identity_from(&gnome_windows()?))
+        }
     }
 
     fn walk_sway_tree(
@@ -2015,39 +2164,57 @@ pub mod linux {
 
         #[test]
         fn gnome_json_and_focus_identity_are_compositor_derived() {
-            let windows = parse_gnome_windows(gnome_payload()).expect("GNOME JSON");
+            let windows = helper_json::<HelperWindow>(gnome_payload()).expect("GNOME JSON");
             assert_eq!(windows.len(), 2);
-            assert_eq!(gnome_focus_identity_from(&windows), Some(20));
-            assert!(parse_gnome_windows(r#"('[{"pid":100}]',)"#).is_err());
+            assert_eq!(helper_focus_identity(&windows), Some(20));
+            assert!(helper_json::<HelperWindow>(r#"('[{"pid":100}]',)"#).is_err());
+        }
+
+        #[test]
+        fn kwin_snapshot_maps_onto_the_shared_helper_rules() {
+            let raw = r#"('[{"active":false,"app_id":"target","h":780,"minimized":false,"pid":100,"stacking":1,"surface":{"h":752,"w":940,"x":0,"y":28},"title":"target","token":7,"uuid":"a","w":940,"x":0,"y":0},{"active":true,"app_id":"sentinel","h":1080,"minimized":false,"pid":200,"stacking":2,"surface":{"h":1080,"w":1920,"x":0,"y":0},"title":"sentinel","token":8,"uuid":"b","w":1920,"x":0,"y":0},{"active":false,"app_id":"new","h":10,"minimized":false,"pid":300,"stacking":-1,"title":"new","token":9,"uuid":"c","w":10,"x":0,"y":0}]',)"#;
+            let windows = kwin_windows_from(raw).expect("KWin helper JSON");
+            assert_eq!(helper_focus_identity(&windows), Some(8));
+            // The driver's own handle for a KWin window is not the helper's
+            // token, so the target is found by its process.
+            let classify = |pid| {
+                let native_id = 1 << 40;
+                classify_helper_target(&windows, TargetWindow { pid, native_id })
+            };
+            assert_eq!(classify(100), TargetZ::BackgroundOccluded);
+            assert_eq!(classify(200), TargetZ::Foreground);
+            assert_eq!(classify(300), TargetZ::Minimized);
+            assert_eq!(classify(400), TargetZ::NotFound);
+            assert!(kwin_windows_from("('{}',)").is_err());
         }
 
         #[test]
         fn gnome_only_full_higher_cover_occludes() {
-            let mut windows = parse_gnome_windows(gnome_payload()).expect("GNOME JSON");
+            let mut windows = helper_json::<HelperWindow>(gnome_payload()).expect("GNOME JSON");
             let target = TargetWindow {
                 pid: 100,
                 native_id: 10,
             };
             assert_eq!(
-                classify_gnome_target(&windows, target),
+                classify_helper_target(&windows, target),
                 TargetZ::BackgroundOccluded
             );
             windows[1].w = 200;
             assert_eq!(
-                classify_gnome_target(&windows, target),
+                classify_helper_target(&windows, target),
                 TargetZ::BackgroundVisible
             );
             windows[1].w = 800;
             windows[1].visible = false;
             assert_eq!(
-                classify_gnome_target(&windows, target),
+                classify_helper_target(&windows, target),
                 TargetZ::BackgroundVisible
             );
         }
 
         #[test]
         fn gnome_fullscreen_test_sentinel_covers_the_visible_part_of_an_oversized_target() {
-            let mut windows = parse_gnome_windows(gnome_payload()).expect("GNOME JSON");
+            let mut windows = helper_json::<HelperWindow>(gnome_payload()).expect("GNOME JSON");
             let target = TargetWindow {
                 pid: 100,
                 native_id: 10,
@@ -2056,29 +2223,32 @@ pub mod linux {
             windows[0].w = 1020;
             windows[1].title = "CuaTestHarness Sentinel [cdp=12345]".to_owned();
             assert_eq!(
-                classify_gnome_target(&windows, target),
+                classify_helper_target(&windows, target),
                 TargetZ::BackgroundOccluded
             );
 
             windows[1].title = "ordinary window".to_owned();
             assert_eq!(
-                classify_gnome_target(&windows, target),
+                classify_helper_target(&windows, target),
                 TargetZ::BackgroundVisible
             );
         }
 
         #[test]
         fn gnome_focused_and_minimized_are_direct() {
-            let mut windows = parse_gnome_windows(gnome_payload()).expect("GNOME JSON");
+            let mut windows = helper_json::<HelperWindow>(gnome_payload()).expect("GNOME JSON");
             let target = TargetWindow {
                 pid: 100,
                 native_id: 10,
             };
             windows[0].focused = true;
-            assert_eq!(classify_gnome_target(&windows, target), TargetZ::Foreground);
+            assert_eq!(
+                classify_helper_target(&windows, target),
+                TargetZ::Foreground
+            );
             windows[0].focused = false;
             windows[0].minimized = true;
-            assert_eq!(classify_gnome_target(&windows, target), TargetZ::Minimized);
+            assert_eq!(classify_helper_target(&windows, target), TargetZ::Minimized);
         }
     }
 }
@@ -2146,12 +2316,54 @@ mod tests {
             before.clone(),
             before,
             DesktopJournal {
-                transient_raises: vec!["window 7 above pid 10 at +274 ms".to_owned()],
+                transient_raises: vec![TransientRaise::lasting(Duration::from_millis(30))],
                 ..DesktopJournal::default()
             },
         );
         assert!(delta.passed().is_empty());
         assert!(delta.violations()[0].contains("during the action"));
+    }
+
+    fn z_order_delta(raises: Vec<TransientRaise>, allowance: Duration) -> ObservationDelta {
+        let before = snapshot(10, TargetZ::BackgroundOccluded, (100.0, 100.0));
+        evaluate_with(
+            ObserverCapabilities {
+                z_order: true,
+                ..ObserverCapabilities::default()
+            },
+            &[OracleKind::ZOrder],
+            before.clone(),
+            before,
+            DesktopJournal {
+                transient_raises: raises,
+                ..DesktopJournal::default()
+            },
+            allowance,
+        )
+    }
+
+    #[test]
+    fn a_single_frame_raise_passes_only_inside_the_allowance() {
+        let allowance = Duration::from_millis(100);
+        let flash = TransientRaise::lasting(Duration::from_millis(40));
+        assert!(z_order_delta(vec![flash.clone()], allowance)
+            .violations()
+            .is_empty());
+        // No allowance, no tolerance: the default for every other cell.
+        assert_eq!(
+            z_order_delta(vec![flash], Duration::ZERO)
+                .violations()
+                .len(),
+            1
+        );
+        // A raise that outlasts the allowance fails, as does one never put back.
+        let long = TransientRaise::lasting(Duration::from_millis(101));
+        assert_eq!(z_order_delta(vec![long], allowance).violations().len(), 1);
+        let stuck = TransientRaise {
+            persisted: true,
+            ..TransientRaise::lasting(Duration::from_millis(10))
+        };
+        assert_eq!(z_order_delta(vec![stuck], allowance).violations().len(), 1);
     }
 
     #[test]

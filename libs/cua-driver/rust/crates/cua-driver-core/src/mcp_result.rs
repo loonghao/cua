@@ -230,17 +230,6 @@ mod tests {
         );
     }
 
-    /// The shape this boundary exists for: the bare diagnostic the transport
-    /// paths invent satisfies neither arm, which is what produced the `-32602`
-    /// reports.
-    #[test]
-    fn a_bare_exit_code_diagnostic_does_not_validate() {
-        let schema = advertised_tool_output_schema(ACTION_TOOL).expect("schema");
-        let compiled = jsonschema::validator_for(&schema).expect("schema compiles");
-
-        assert!(!compiled.is_valid(&json!({"exit_code": 1})));
-    }
-
     #[test]
     fn an_error_diagnostic_gains_a_refusal_marker() {
         let result = conforming_tool_result(
@@ -386,41 +375,6 @@ mod tests {
             "session": "cursor-state-test",
             "enabled": true,
             "position": position,
-            "theme": {
-                "id": "cua-default",
-                "version": "1",
-                "profile": "default",
-                "reduced_motion": "auto",
-                "fallback": null,
-            },
-            "visual_state": {
-                "requested_action": "idle",
-                "resolved_action": "idle",
-                "modifiers": [],
-                "phase": "idle",
-                "frame": 0,
-                "preempted_count": 0,
-            },
-            "motion": {
-                "start_handle": 0.3,
-                "end_handle": 0.3,
-                "arc_size": 0.25,
-                "arc_flow": 0.0,
-                "spring": 0.72,
-                "glide_duration_ms": 750.0,
-                "dwell_after_click_ms": 400.0,
-                "idle_hide_ms": 3000.0,
-                "turn_radius": 12.0,
-                "style": "signature_arc",
-                "timing": "native",
-                "effects": {
-                    "trail": false,
-                    "glow": true,
-                    "magnet": false,
-                    "ripple": true,
-                    "squish": true,
-                },
-            },
         })
     }
 

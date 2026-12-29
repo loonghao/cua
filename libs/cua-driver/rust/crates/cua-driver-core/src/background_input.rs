@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure exact-target decisions for macOS-style background input (v1).
+//! Pure exact-target decisions for background input.
 //!
-//! Background mutation must carry one exact `(pid, CGWindowID)` target from
+//! Background mutation must carry one exact `(pid, window)` target from
 //! request to postcondition. The platform shell gathers fresh facts about that
 //! target immediately before dispatch and asks this module for exactly one
 //! decision: execute the requested route, or refuse with a stable
@@ -12,16 +12,20 @@
 //! action.
 //!
 //! This module owns no platform objects and performs no I/O, so the complete
-//! state-policy matrix is testable in ordinary CI. See
-//! `docs/macos-background-input-v1-plan.md` for the design contract.
+//! state-policy matrix is testable in ordinary CI.
+
+mod reach;
+mod retry;
+pub use reach::Aimed;
+pub use retry::{decide_with_retry, FactSource, RetryPolicy, RetryReport};
 
 use serde_json::{json, Value};
 
-/// The canonical target key: the requested `(pid, CGWindowID)`.
+/// The canonical target key: the requested process and window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExactWindowTarget {
-    pub pid: i32,
-    pub window_id: u32,
+    pub pid: u32,
+    pub window_id: u64,
 }
 
 /// WindowServer's attribution of the requested CGWindowID, resolved
@@ -33,7 +37,7 @@ pub enum WindowServerOwnership {
     /// WindowServer has no record of the id — closed, stale, or fabricated.
     NotFound,
     /// The window exists but another process owns it (out-of-process panels).
-    ForeignPid { owner_pid: i32 },
+    ForeignPid { owner_pid: u32 },
 }
 
 /// Whether an explicitly addressed element was proven to belong to the
@@ -64,9 +68,11 @@ pub enum ElementAncestry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTargetFacts {
     pub window_server: WindowServerOwnership,
-    /// The requested CGWindowID is claimed by one of the application's fresh
-    /// `AXWindows` (mapped through `_AXUIElementGetWindow`). Absent means
-    /// off-Space or AX-unresolved: observation-only.
+    /// The requested CGWindowID is claimed, through `_AXUIElementGetWindow`, by
+    /// one of the application's fresh `AXWindows`, or by an `AXWindow` the app
+    /// exposes as `AXChildren`, `AXFocusedWindow` or `AXMainWindow` while
+    /// leaving it out of `AXWindows`. Only an exact id match counts. Absent
+    /// means off-Space or AX-unresolved: observation-only.
     pub ax_window_present: bool,
     /// `AXMinimized` on the exact target window. `None` means the attribute
     /// could not be read — an unproven fact, which fails closed for pointer
@@ -176,17 +182,7 @@ pub struct BackgroundRefusal {
 /// when it belongs to the exact requested window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetBoundVerification {
-    pub window_id: u32,
-}
-
-impl TargetBoundVerification {
-    /// Whether a readback observed on an element whose resolved window is
-    /// `evidence_window_id` may confirm the requested action. Unresolvable
-    /// evidence (`None`) is never accepted — it is unverifiable, not proof —
-    /// and a sibling window's state can never confirm the requested target.
-    pub fn accepts_evidence_from(&self, evidence_window_id: Option<u32>) -> bool {
-        evidence_window_id == Some(self.window_id)
-    }
+    pub window_id: u64,
 }
 
 /// One decision for one gathered-facts snapshot.
@@ -392,7 +388,7 @@ pub fn decide_background_input(
                     format!(
                         "pid {} owns {} other eligible top-level window(s); process-scoped \
                          key events cannot be proven to reach window {} and could mutate a \
-                         sibling window. Use an exact element action, the page tool for \
+                         sibling window. Use an exact element action, browser_cdp for \
                          browser content, or delivery_mode:\"foreground\"",
                         target.pid, facts.competing_keyboard_destinations, target.window_id
                     ),
@@ -597,16 +593,6 @@ mod tests {
                 "{action:?} is window-addressed and stays available"
             );
         }
-    }
-
-    /// A sibling window's state can never satisfy the requested target's
-    /// verification plan, and unresolvable evidence is not proof.
-    #[test]
-    fn sibling_readback_never_confirms_the_requested_window() {
-        let verification = TargetBoundVerification { window_id: 700 };
-        assert!(verification.accepts_evidence_from(Some(700)));
-        assert!(!verification.accepts_evidence_from(Some(701)), "sibling");
-        assert!(!verification.accepts_evidence_from(None), "unresolvable");
     }
 
     #[test]

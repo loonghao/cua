@@ -13,9 +13,7 @@ name: "CI: openkoalabot-example (TypeScript and Swift)"
 # composite actions it runs (the map and the reasons are in
 # .github/scripts/ci_swift_samples_scope.py). There is no event-level `paths:`
 # filter: the cheap ubuntu `scope` job always runs and decides, so the `ci:full`
-# label and every push to main reach it. Rust-internal
-# changes that leave the binding alone are covered by the full run on every
-# push to main. Release-please branches skip both
+# label and pushes to main reach it. Release-please branches skip both
 # jobs as they always have. The TypeScript job keeps the trigger paths this
 # workflow had before; the scope job evaluates them too.
 
@@ -24,6 +22,8 @@ on:
   merge_group:
   push:
     branches: [main]
+  # The full build on main, whatever changed (a push builds only when it touches
+  # the sample or its dependencies).
   workflow_dispatch:
 
 permissions:
@@ -78,8 +78,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
         with:
@@ -93,6 +94,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: ./.github/actions/wasm-bindgen
+      # A checksum-verified release binary, like wasm-bindgen above.
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: wasm-pack@0.13.1
       - name: Build the cua SDK (native and wasm) and @trycua/cua
         run: |
           (cd libs/cua && cargo build --locked --release -p cua-sdk-native)
@@ -100,8 +106,6 @@ jobs:
           npm ci
           node ../scripts/stage-uniffi-library.mjs --only=node
           npm run build
-          command -v wasm-pack >/dev/null || curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 20 https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -f
-          command -v wasm-bindgen >/dev/null || cargo install --locked wasm-bindgen-cli --version 0.2.126
           npm run build:browser
       - name: Test the sample
         working-directory: examples/openkoalabot-example-ts
@@ -136,6 +140,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
         run: |
           set -euo pipefail
           # Fails when the dependency map no longer matches the Swift manifests.
@@ -145,10 +150,11 @@ jobs:
             # Both names of a renamed file: moving a dependency out of a mapped
             # directory is still a change to the dependency.
             files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
-          elif [[ "$EVENT" == push && "$BEFORE" =~ [1-9a-f] ]]; then
-            # Same for the commits a push to main brought in. A new branch (all-zero
-            # BEFORE) or a failed listing leaves `files` empty, which runs the full build.
-            files=$(gh api --paginate "repos/$REPO/compare/$BEFORE...$SHA?per_page=100" --jq '.files[] | .filename, (.previous_filename // empty)' || true)
+          elif [[ "$EVENT" == push && "$FORCED" == false && "$BEFORE" =~ [1-9a-f] ]]; then
+            # The compare API lists up to 300 files on the first page only.
+            # An uncertain range or failed request leaves the list empty for a full build.
+            files=$(gh api "repos/$REPO/compare/$BEFORE...$SHA?per_page=1" \
+              --jq 'select(.status == "ahead" and (.files | length) < 300) | .files[] | .filename, (.previous_filename // empty)') || files=""
           fi
           python3 .github/scripts/ci_swift_samples_scope.py scope openkoalabot <<< "$files" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -165,7 +171,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua

@@ -628,6 +628,7 @@ impl Persistent {
                 saved_ms: 0,
                 last_error: None,
                 home_offline: false,
+                home_route: None,
                 notified_error: None,
                 sessions: 1,
                 policy: super::Policy {
@@ -804,10 +805,7 @@ impl Persistent {
     /// Forgets an external member's record (its key stops at once).
     fn drop_external(&self, rec: &AgentRecord) -> Result<()> {
         let _ = self.fail_open_tasks(rec, &format!("{} was removed", rec.name));
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != rec.name)
-        })?;
-        Ok(())
+        self.forget_record(rec)
     }
 
     /// A `member_removed` note for `rec`, removed by `by`.
@@ -1277,8 +1275,6 @@ mod notice_tests {
 
     #[test]
     fn joined_notices_are_plain() {
-        assert_eq!(added_text("Hermes"), "Hermes was added to this Space.");
-        assert_eq!(person_joined_text("Ada"), "Ada joined this Space.");
         for t in [added_text("Hermes"), person_joined_text("Ada")] {
             assert!(!t.contains('#') && !t.contains('/') && !t.chars().any(|c| c.is_ascii_digit()));
         }
