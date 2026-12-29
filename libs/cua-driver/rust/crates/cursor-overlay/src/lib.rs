@@ -71,6 +71,9 @@ pub enum OverlayCommand {
 /// Overlay settings from the command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CursorConfig {
+    /// Optional opaque identity for an embedded Windows host's capture fence.
+    #[cfg(target_os = "windows")]
+    pub cursor_id: String,
     /// `--no-overlay` turns it off for the whole process.
     pub enabled: bool,
     /// `--cursor-reduced-motion on`: snap instead of gliding.
@@ -82,6 +85,8 @@ pub struct CursorConfig {
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            cursor_id: String::new(),
             enabled: true,
             reduced_motion: false,
             idle_hide_ms: cua_driver_core::agent_cursor::default_idle_hide_ms(),

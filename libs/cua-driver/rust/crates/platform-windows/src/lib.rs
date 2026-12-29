@@ -148,6 +148,8 @@ mod uia;
 mod msaa;
 
 #[cfg(target_os = "windows")]
+pub mod host_input;
+#[cfg(target_os = "windows")]
 pub mod input;
 
 #[cfg(target_os = "windows")]

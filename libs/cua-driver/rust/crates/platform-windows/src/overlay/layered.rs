@@ -379,11 +379,16 @@ fn run_window_thread(ready: &Sender<u32>, reply: &Sender<isize>) {
 /// Returns 0 when Windows refuses.
 unsafe fn create_window(class: &WNDCLASSEXW) -> isize {
     let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    // It has no title, and window lists leave out untitled windows.
+    // Standalone windows remain untitled. A registered host can authenticate
+    // its own cursor windows by checking process, class and opaque title.
+    let title = super::WINDOW_TITLE
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
     let created = CreateWindowExW(
         ex_style,
         CLASS,
-        PCWSTR::null(),
+        title,
         WS_POPUP,
         0,
         0,
