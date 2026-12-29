@@ -447,6 +447,10 @@ pub fn request_window_frame(
             height as u32,
         ]),
     );
+    // The caller reads geometry through a different connection. Keep this
+    // connection alive until X11 has processed SendEvent. A flush alone
+    // only drains the client buffer. The window manager may still apply the
+    // change asynchronously, so the caller must verify the resulting frame.
     Ok(conn
         .send_event(
             false,
@@ -454,7 +458,8 @@ pub fn request_window_frame(
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
             event,
         )
-        .and_then(|_| conn.flush())
+        .map_err(|error| error.to_string())
+        .and_then(|sent| sent.check().map_err(|error| error.to_string()))
         .err()
         .map(|error| format!("_NET_MOVERESIZE_WINDOW request failed: {error}")))
 }
