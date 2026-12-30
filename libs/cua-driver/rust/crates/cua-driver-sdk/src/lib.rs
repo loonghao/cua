@@ -21,6 +21,7 @@ use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
     DaemonRequest, ToolObservationOrigin,
 };
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1713,6 +1714,35 @@ impl CuaDriver {
         self.invoke(name, arguments).await
     }
 
+    /// A live adapter consumes the pixels in process. Only the embedded
+    /// backend shares this request's result slot. Across a process boundary
+    /// the ordinary MCP images remain in the result for the adapter to read.
+    /// Neither the public SDK records nor the native ABI carry frame handles.
+    #[doc(hidden)]
+    pub async fn call_window_state_with_frame(
+        &self,
+        mut arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<(ToolResult, Option<Arc<RgbaFrame>>), DriverError> {
+        const NAME: &str = "get_window_state";
+        let read = async {
+            if owner.is_some() {
+                self.call_tool_on_transport(NAME, arguments, owner).await
+            } else {
+                cua_driver_core::tool_args::sanitize_reserved_args(&mut arguments);
+                self.invoke(NAME, arguments).await
+            }
+        };
+        if !matches!(&self.backend, DriverBackend::Embedded(_)) {
+            return Ok((read.await?, None));
+        }
+        let (result, frame) =
+            cua_driver_core::desktop_state::Dispatch::with_window_frame(read).await;
+        let result = result?;
+        let frame = frame.filter(|_| !result.is_error);
+        Ok((result, frame))
+    }
+
     /// Rust-only ingress for packed `browser`'s pinned read-only `view.js`
     /// snapshot. Only available on the in-process embedded backend; never
     /// reachable from public SDK callers, the C ABI, or any wire transport.
@@ -3109,6 +3139,7 @@ mod tests {
             CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Python).unwrap();
         let result = driver
             .get_desktop_state(GetDesktopStateInput {
+                display_id: Some("DP-1".into()),
                 metadata_only: None,
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
@@ -3124,7 +3155,10 @@ mod tests {
         let request = server.join().unwrap();
         assert_eq!(request["method"], "call");
         assert_eq!(request["name"], "get_desktop_state");
-        assert_eq!(request["args"], serde_json::json!({"session": "run-1"}));
+        assert_eq!(
+            request["args"],
+            serde_json::json!({"session": "run-1","display_id":"DP-1"})
+        );
         assert_eq!(request["observation_origin"], "direct");
         assert_eq!(request["client_kind"], "python_sdk");
     }
@@ -3409,6 +3443,17 @@ mod tests {
                 })
                 .unwrap(),
                 "list" => serde_json::json!({"tools": []}),
+                "call" if request.name.as_deref() == Some("get_window_state") => {
+                    assert_eq!(
+                        request.arguments,
+                        Some(serde_json::json!({"pid":42,"window_id":7}))
+                    );
+                    serde_json::json!({
+                        "content":[{"type":"image","mimeType":"image/png","data":"cG5n"}],
+                        "structuredContent":{"pid":42,"window_id":7},
+                        "isError":false,
+                    })
+                }
                 "call" => serde_json::json!({
                     "content": [{"type": "text", "text": if self.bound { "bound" } else { "compatibility" }}],
                     "structuredContent": {"ok": true},
@@ -3449,6 +3494,24 @@ mod tests {
         fn connection_generation(&self) -> &str {
             "test-generation"
         }
+    }
+
+    #[tokio::test]
+    async fn live_window_reads_keep_the_remote_envelope_and_image_intact() {
+        let driver =
+            CuaDriver::connect_remote(Arc::new(FakeRemoteChannel { bound: false })).unwrap();
+        for owner in [None, Some("connection")] {
+            let args = serde_json::json!({"pid":42,"window_id":7,"_local":true});
+            let (result, pixels) = driver
+                .call_window_state_with_frame(args, owner)
+                .await
+                .unwrap();
+            assert!(pixels.is_none());
+            assert_eq!(result.images.len(), 1);
+            assert_eq!(result.images[0].mime_type, "image/png");
+            assert_eq!(result.images[0].data_base64, "cG5n");
+        }
+        driver.shutdown().await.unwrap();
     }
 
     #[tokio::test]

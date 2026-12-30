@@ -151,6 +151,29 @@ class RepositoryContracts(unittest.TestCase):
                 self.assertNotRegex(code, encoding)
                 self.assertNotRegex(code, r"\b(?:serde_json|Content|ToolResult)\b")
 
+    def test_live_camera_keeps_native_pixels_until_the_wire(self):
+        live = DRIVER / "crates/cua-driver-live/src"
+        core = DRIVER / "crates/cua-driver-core/src"
+        camera = production_source(live / "camera.rs")
+        self.assertRegex(camera, r"Arc\s*<\s*RgbaFrame\s*>")
+        self.assertNotRegex(camera, r"Arc\s*<\s*Value\s*>")
+        # Encoded input belongs to the SDK/remote adapter. Only the wire
+        # layer should create an encoded output from an observation.
+        codecs = (
+            r"\b(?:png_bytes_to_jpeg|from_png|into_png|encode_png|encode_pixels|"
+            r"encode_rgba_to_png|base64|BASE64|STANDARD|data_base64|ImageReader|"
+            r"load_from_memory(?:_with_format)?|PngDecoder|PngEncoder|JpegEncoder)\b"
+            r"|\.\s*decode(?:_slice|_vec)?\s*\("
+        )
+        for path in (live / "camera.rs", core / "engine/observe.rs", core / "engine/observe/window.rs"):
+            with self.subTest(path=path):
+                self.assertNotRegex(production_source(path), codecs)
+        # Only a forwarded, already-encoded MCP response needs header parsing.
+        self.assertNotRegex(
+            production_source(live / "transport/media.rs"),
+            r"\b(?:png_dimensions|JpegDecoder|png_bytes_to_jpeg)\b|\.\s*decode(?:_slice|_vec)?\s*\(",
+        )
+
     def test_driver_one_shot_capture_state(self):
         # Pin names AND types per file, including function-local statics.
         # Only live capture, screencast and duplication modules own streams.
@@ -231,7 +254,10 @@ class RepositoryContracts(unittest.TestCase):
         self.assertRegex(cascade, r"xshm\(xid\).*xgetimage\(xid\).*is_root_unreadable\(.*imagemagick\(xid\)")
         mac = body("macos", "screenshot_display_image")
         self.assertNotRegex(mac, r"tool\s*::\s*capture\s*\(")
-        self.assertRegex(mac, r"match display_native\(None, 0\) \{ Err\(.*display_tool\(\)")
+        self.assertRegex(mac, r"let id = displays::main_id\(\); match display_native\(id, Vec::new\(\), 0\) \{ Err\(.*display_tool\(id\)")
+        selected = body("macos", "display_without_overlay")
+        self.assertRegex(selected, r"wake_for_capture\(id\).*display_native\(id,.*display_tool\(id\)")
+        self.assertNotIn("main_id(", selected)
         self.assertLess(mac.index("display_native("), mac.index("display_tool("))
 
     def test_guest_native_input_dependencies(self):

@@ -1,5 +1,78 @@
 # Changelog
 
+## [0.46.44](https://github.com/trycua/cua/compare/cua-spaces-v0.46.43...cua-spaces-v0.46.44) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spaces-web, installers:** drop late answers and install, update and remove cleanly ([#11321](https://github.com/trycua/cua/issues/11321)) ([e77de4f](https://github.com/trycua/cua/commit/e77de4f9a7c54010d9d2ed3257c2cbf34a4de5f6))
+* **spaces-macos:** bundle cua 0.36.18 in Cua Spaces ([#11315](https://github.com/trycua/cua/issues/11315)) ([e8a1603](https://github.com/trycua/cua/commit/e8a16039a778f09789bb4965bd9a16c770332adf))
+* **spaces-swift:** keep replaced tokens, run metadata and printed secrets safe in the Swift packages ([#11318](https://github.com/trycua/cua/issues/11318)) ([48eebb9](https://github.com/trycua/cua/commit/48eebb9771ce7eb0fd4888e5e61f0f99443ecb8e))
+
+## [0.46.43](https://github.com/trycua/cua/compare/cua-spaces-v0.46.42...cua-spaces-v0.46.43) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spaces:** keep late answers and the last account out of the Spaces apps ([#11303](https://github.com/trycua/cua/issues/11303)) ([44590e2](https://github.com/trycua/cua/commit/44590e29772074cb6c3d1067b1ef4a8eaebaedfa))
+
+## [0.46.42](https://github.com/trycua/cua/compare/cua-spaces-v0.46.41...cua-spaces-v0.46.42) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** close privacy, memory and file-safety gaps in six crates ([#11291](https://github.com/trycua/cua/issues/11291)) ([1fc145d](https://github.com/trycua/cua/commit/1fc145dc8ca01852d417750095f708755e5a3e28))
+
+## [0.46.41](https://github.com/trycua/cua/compare/cua-spaces-v0.46.40...cua-spaces-v0.46.41) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-ci, cua-spaces:** keep fork jobs under egress policy and clean up after failures ([#11296](https://github.com/trycua/cua/issues/11296)) ([13f6c81](https://github.com/trycua/cua/commit/13f6c81b486da9fde5a8df21cf055dd6aeb0ea50))
+* **cua-sdk:** keep files and images in use through renames and cache cleanup ([#11289](https://github.com/trycua/cua/issues/11289)) ([76722a1](https://github.com/trycua/cua/commit/76722a111250cc8d6a34efa227a92fe1e47055b7))
+* **cua:** correct child budgets, share stops and session exports ([#11284](https://github.com/trycua/cua/issues/11284)) ([b12b5d6](https://github.com/trycua/cua/commit/b12b5d6d4c593f0c137fa2ea4c4194cb2b02dd54))
+* **cua:** harden sign-in, Keyvault prompts, and share sockets ([#11285](https://github.com/trycua/cua/issues/11285)) ([83778b5](https://github.com/trycua/cua/commit/83778b5f74ee751d967bc23be49b241171593ba4))
+* **cua:** keep cloud tokens, config secrets and agent words apart ([#11290](https://github.com/trycua/cua/issues/11290)) ([c282d55](https://github.com/trycua/cua/commit/c282d5506560e80039685a7e95b82de9fd7a83c8))
+* **cua:** report cut tunnels as cut, keep tickets out of logs, finish long downloads ([#11288](https://github.com/trycua/cua/issues/11288)) ([65ae03e](https://github.com/trycua/cua/commit/65ae03e670cd5a4edb1a887497fc30181c2e136c))
+* **deps:** bump tar override to 8.2.3 ([#11297](https://github.com/trycua/cua/issues/11297)) ([1ed4fea](https://github.com/trycua/cua/commit/1ed4feaa668f605459817478abd890758bc98ce1))
+* **spaces-macos:** bundle cua 0.36.17 in Cua Spaces ([#11292](https://github.com/trycua/cua/issues/11292)) ([7a7f1df](https://github.com/trycua/cua/commit/7a7f1df0eebc6481377b061ddaf469b9806a0c3f))
+
+## [0.46.40](https://github.com/trycua/cua/compare/cua-spaces-v0.46.39...cua-spaces-v0.46.40) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-sdk,cua-sandbox-core,cua-host:** redact secrets in Debug, close checkpoint races, and bound the permission check ([#11280](https://github.com/trycua/cua/issues/11280)) ([c4e2f99](https://github.com/trycua/cua/commit/c4e2f996d231abd911e2a92dcd5612eb11f34f47))
+
+## [0.46.39](https://github.com/trycua/cua/compare/cua-spaces-v0.46.38...cua-spaces-v0.46.39) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-cli, cua-spaces-cli:** keep recordings private, terminals safe and reads bounded ([#11010](https://github.com/trycua/cua/issues/11010)) ([a69d405](https://github.com/trycua/cua/commit/a69d405e1f015a571f585594dd7abb0944c04f5a))
+* **cua-spaces:** keep cancelled updates open, late reads out and phone keys whole ([#11271](https://github.com/trycua/cua/issues/11271)) ([a484811](https://github.com/trycua/cua/commit/a4848114342fb52085f43221fec97842733d6b49))
+
+## [0.46.38](https://github.com/trycua/cua/compare/cua-spaces-v0.46.37...cua-spaces-v0.46.38) (2026-12-29)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.36.15 in Cua Spaces ([#11267](https://github.com/trycua/cua/issues/11267)) ([14d4abe](https://github.com/trycua/cua/commit/14d4abeed3cfafbef7f095139f300cf3038e54b0))
+
+## [0.46.37](https://github.com/trycua/cua/compare/cua-spaces-v0.46.36...cua-spaces-v0.46.37) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spaces:** recover failed updates, stale window state and late reads ([#11257](https://github.com/trycua/cua/issues/11257)) ([7579325](https://github.com/trycua/cua/commit/7579325a77ee5857fd26d123cfdb2d9e5b35cc30))
+
+## [0.46.36](https://github.com/trycua/cua/compare/cua-spaces-v0.46.35...cua-spaces-v0.46.36) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep the user's images in cleanup and replace damaged cached layers ([#11252](https://github.com/trycua/cua/issues/11252)) ([53691d1](https://github.com/trycua/cua/commit/53691d1f56114e22096be99682591dd854b20730))
+
 ## [0.46.35](https://github.com/trycua/cua/compare/cua-spaces-v0.46.34...cua-spaces-v0.46.35) (2026-12-29)
 
 

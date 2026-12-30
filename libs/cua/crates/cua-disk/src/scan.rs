@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cua_image::cache::{CacheLock, LOCK_STALE};
-use cua_vmm::container::ledger::PullLedger;
+use cua_vmm::container::ledger::{PullLedger, PullRecord};
 use cua_vmm::disk::{self, CacheConfig, Space};
 use serde::Serialize;
 
@@ -222,7 +222,7 @@ impl Report {
     }
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -252,6 +252,19 @@ fn runs_a_vm(dir: &Path) -> bool {
         })
 }
 
+/// Whether something is being built into `dir`, an entry of `build/`.
+pub(crate) fn builds(dir: &Path) -> bool {
+    dir.is_dir() && (CacheLock::held(&dir.join(".lock"), LOCK_STALE) || runs_a_vm(dir))
+}
+
+/// Whether two spellings name one image (`alpine:3.20` is
+/// `docker.io/library/alpine:3.20`): an engine need not list a tag the way it
+/// was pulled.
+fn same_image(a: &str, b: &str) -> bool {
+    let name = |r: &str| cua_image::rootfs::image_name(r).ok();
+    a == b || name(a).is_some_and(|a| Some(a) == name(b))
+}
+
 /// What the QEMU entries use.
 #[derive(Default)]
 struct QemuUse {
@@ -260,6 +273,20 @@ struct QemuUse {
     /// Entries that could not be read: what they use is unknown, so nothing
     /// a VM's disk can sit on may be called unused.
     unread: Vec<String>,
+}
+
+impl QemuUse {
+    /// The entries that use a file in `dir`.
+    fn by(&self, dir: &Path) -> Vec<String> {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut by: BTreeSet<String> = BTreeSet::new();
+        for (f, names) in &self.files {
+            if f.starts_with(&canon) || f.starts_with(dir) {
+                by.extend(names.iter().cloned());
+            }
+        }
+        by.into_iter().collect()
+    }
 }
 
 /// Collects a [`Report`].
@@ -441,6 +468,12 @@ impl Scanner {
             *out.entry(i.name).or_default() += i.bytes;
         }
         out
+    }
+
+    /// Whether a VM's disk may sit on a file in `dir`, as things are now.
+    pub(crate) fn may_back_a_vm(&self, dir: &Path) -> bool {
+        let used = self.scan_qemu(&mut Vec::new());
+        !used.unread.is_empty() || !used.by(dir).is_empty()
     }
 
     /// Scans everything now.
@@ -634,16 +667,6 @@ impl Scanner {
                 n.join(", ")
             }
         };
-        let users_of = |dir: &Path| -> Vec<String> {
-            let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            let mut by: BTreeSet<String> = BTreeSet::new();
-            for (f, names) in &used.files {
-                if f.starts_with(&canon) || f.starts_with(dir) {
-                    by.extend(names.iter().cloned());
-                }
-            }
-            by.into_iter().collect()
-        };
         for (sub, kind, done) in [
             ("disks", "containerdisk", "disk.qcow2"),
             ("rootfs", "rootfs", ".complete"),
@@ -660,7 +683,7 @@ impl Scanner {
                 // Not the lock file of a pull that was killed.
                 let locked = CacheLock::held(&dir.join(".lock"), LOCK_STALE);
                 let in_progress = locked || !dir.join(done).exists();
-                let by = users_of(&dir);
+                let by = used.by(&dir);
                 let stale = in_progress
                     && !locked
                     && disk::last_used(&dir)
@@ -729,7 +752,7 @@ impl Scanner {
                 bytes: disk::allocated_size(&p),
                 last_used: disk::last_used(&p).map(unix),
                 evictable: true,
-                in_progress: runs_a_vm(&p),
+                in_progress: builds(&p),
                 target: Target::Path(p),
                 ..Default::default()
             });
@@ -863,6 +886,18 @@ impl Scanner {
                 ..Default::default()
             });
         }
+        // The reference of a recorded pull names another image now (the user
+        // pulled or built it again): that one is not the SDK's to remove.
+        let moved = |r: &PullRecord| {
+            images
+                .iter()
+                .any(|i| i.id != r.image_id && i.tags.iter().any(|t| same_image(t, &r.reference)))
+        };
+        // Whether `r` still speaks for image `i`. One whose reference moved on
+        // is left over from the SDK's pull, unless the user gave it a name.
+        let recorded = |r: &PullRecord, i: &docker::DockerImage| {
+            r.image_id == i.id && (i.tags.is_empty() || !moved(r))
+        };
         // Images the SDK wrote (labelled or in its own repositories) or
         // pulled (ledger). Nothing else is listed or touched.
         for i in &images {
@@ -871,7 +906,7 @@ impl Scanner {
                 .tags
                 .iter()
                 .any(|t| t.starts_with(docker::MANAGED_REPO_PREFIX));
-            let record = records.iter().find(|r| r.image_id == i.id);
+            let record = records.iter().find(|r| recorded(r, i));
             if (docker::is_managed(&i.labels) || ours_repo) && !this_home(&i.labels) {
                 continue;
             }
@@ -905,6 +940,7 @@ impl Scanner {
             // Remove by the SDK's own reference: an image the user also
             // tagged keeps its other names.
             let target = match (&kind[..], record) {
+                ("pulled-image", Some(r)) if moved(r) => image_target(i.id.clone()),
                 ("pulled-image", Some(r)) => image_target(r.reference.clone()),
                 _ => image_target(
                     i.tags
@@ -945,9 +981,10 @@ impl Scanner {
                 ..Default::default()
             });
         }
-        // Ledger records whose image is gone (removed outside the SDK).
+        // Ledger records whose image is gone (removed outside the SDK), or is
+        // the user's now.
         for r in &records {
-            if !images.iter().any(|i| i.id == r.image_id) {
+            if !images.iter().any(|i| recorded(r, i)) {
                 items.push(Item {
                     category: Category::DockerImages,
                     kind: "stale-record".into(),

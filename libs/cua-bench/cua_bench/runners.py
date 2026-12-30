@@ -152,6 +152,8 @@ async def run_single_task(
             values = result
         else:
             values = [result]
+        # numpy scalars as their Python values, as `cb run` reads them.
+        values = [v.item() if getattr(v, "ndim", None) == 0 else v for v in values]
         for value in values:
             if not isinstance(value, (int, float)):
                 raise ValueError("Evaluator reward must be numeric")
@@ -169,14 +171,15 @@ async def run_single_task(
         )
         return outcome
 
-    except Exception as e:
+    # Task code runs in this process, so its sys.exit() arrives here too.
+    except (Exception, SystemExit) as e:
         outcome = TaskResult(
             task_path=str(env_path),
             variant_id=task_index,
             success=False,
             reward=0.0,
             steps=step_count,
-            error=str(e),
+            error=repr(e) if isinstance(e, SystemExit) else str(e),
         )
         return outcome
     finally:

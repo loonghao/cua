@@ -11,6 +11,8 @@ from ..ocr import TimeoutException, load_reader, run_with_timeout
 
 logger = logging.getLogger(__name__)
 
+# Marks the image that check_ocr_box shows, among those the caller has in the same axes
+_SHOWN_IMAGE_GID = "som-ocr-result"
 
 # Initialize EasyOCR with optimized settings
 logger.info("Initializing EasyOCR with optimized settings...")
@@ -120,7 +122,12 @@ def check_ocr_box(
             cv2.rectangle(
                 opencv_img, (x_int, y_int), (x_int + a_int, y_int + b_int), (0, 255, 0), 2
             )
-        plt.imshow(cv2.cvtColor(opencv_img, cv2.COLOR_BGR2RGB))
+        # The axes keep every image. Without this, each call would hold one more
+        # screenshot, and a larger earlier one would show behind the new one.
+        for shown in plt.gca().get_images():
+            if shown.get_gid() == _SHOWN_IMAGE_GID:
+                shown.remove()
+        plt.imshow(cv2.cvtColor(opencv_img, cv2.COLOR_BGR2RGB), gid=_SHOWN_IMAGE_GID)
 
     if output_bb_format == "xywh":
         bb = [get_xywh(item) for item in coord]
@@ -139,22 +146,16 @@ def get_xywh(box):
     Convert a bounding box to xywh format (x, y, width, height).
 
     Args:
-        box: Bounding box coordinates (various formats supported)
+        box: Four numbers (already xywh), two corners, or a list of points
 
     Returns:
         Tuple of (x, y, width, height)
     """
     # Handle different input formats
     if len(box) == 4:
-        # If already in xywh format or xyxy format
         if isinstance(box[0], (int, float)) and isinstance(box[2], (int, float)):
-            if box[2] < box[0] or box[3] < box[1]:
-                # Already xyxy format, convert to xywh
-                x1, y1, x2, y2 = box
-                return x1, y1, x2 - x1, y2 - y1
-            else:
-                # Already in xywh format
-                return box
+            # Already in xywh format
+            return box
     elif len(box) == 2:
         # Format like [[x1,y1],[x2,y2]] from some OCR engines
         (x1, y1), (x2, y2) = box

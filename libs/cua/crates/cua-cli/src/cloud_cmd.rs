@@ -1539,6 +1539,23 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// `--token-stdin` that cannot be read never turns into "no token", which
+    /// would use the cloud's own sign-in instead.
+    #[test]
+    fn a_token_that_cannot_be_read_is_an_error() {
+        let CloudCmd::Test { target } = parse(&["test", "modal", "--token-stdin"]) else {
+            panic!("not a test");
+        };
+        let read = |b: &[u8]| {
+            target
+                .target_with(|| crate::providers::secret_line(b))
+                .map(|t| t.token)
+        };
+        assert_eq!(read(b" tok\n").unwrap().as_deref(), Some("tok"));
+        assert!(read(b"\xff\xfe").is_err());
+        assert!(read(&vec![b'a'; 1 << 20]).is_err());
+    }
+
     #[derive(Parser)]
     struct T {
         #[command(subcommand)]
@@ -2009,5 +2026,26 @@ mod tests {
         };
         assert_eq!(cost_table(&empty), vec!["Nothing ran since 2026-10-01."]);
         assert_eq!(cost_json(&r)["rows"][0]["key"], "research");
+    }
+
+    #[test]
+    fn a_token_that_did_not_arrive_never_falls_back_to_another_sign_in() {
+        let t = TargetArgs {
+            provider: "hetzner".into(),
+            token_stdin: true,
+            ..Default::default()
+        };
+        let e = t.target_with(|| Ok("\n".into())).unwrap_err();
+        assert!(e.to_string().contains("no API token on stdin"), "{e}");
+        let broken = || Err(CuaError::Internal("the pipe broke".into()));
+        let e = t.target_with(broken).unwrap_err();
+        assert!(e.to_string().contains("the pipe broke"), "{e}");
+        // Without the flag stdin is left alone.
+        let t = TargetArgs {
+            token_stdin: false,
+            ..t
+        };
+        let unread = || panic!("stdin was read without --token-stdin");
+        assert_eq!(t.target_with(unread).unwrap().token, None);
     }
 }

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.27.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.14...cua-spacesd-v0.27.15) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** close sharing, keychain, power-off and tunnel gaps ([#11316](https://github.com/trycua/cua/issues/11316)) ([77ed532](https://github.com/trycua/cua/commit/77ed5326589946199a04ea00a957b3a870adc35e))
+
+## [0.27.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.13...cua-spacesd-v0.27.14) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep files, sessions and tokens safe in the daemon and installer ([#11308](https://github.com/trycua/cua/issues/11308)) ([e4b17a8](https://github.com/trycua/cua/commit/e4b17a82b20b3af78311332d5c1750f0f057243e))
+
+## [0.27.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.12...cua-spacesd-v0.27.13) (2026-12-29)
+
+
+### Performance Improvements
+
+* **cua-driver:** share native window frames with live views ([#11266](https://github.com/trycua/cua/issues/11266)) ([13bd121](https://github.com/trycua/cua/commit/13bd121a9379515bb2ca2e008b790fd4de179988))
+
 ## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
 
 

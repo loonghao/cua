@@ -24,8 +24,6 @@ import asyncio
 import base64
 import concurrent.futures
 import logging
-import math
-import numbers
 import os
 import secrets
 import threading
@@ -37,6 +35,7 @@ from typing import Any, Dict, List, Optional
 
 # Import cua_bench components
 from cua_bench import make
+from cua_bench.runner.episode import reward_of
 from cua_bench.types import (
     Action,
     ClickAction,
@@ -212,6 +211,7 @@ class HealthResponse(BaseModel):
     available_envs: int
     active_envs: int
     max_envs: int
+    pid: int
 
 
 # --- Helper Functions ---
@@ -358,6 +358,8 @@ def deserialize_action(action_dict: Dict[str, Any]) -> Action:
         return ScrollAction(
             direction=action_dict.get("direction", "up"),
             amount=int(action_dict.get("amount", 100)),
+            x=None if action_dict.get("x") is None else int(action_dict["x"]),
+            y=None if action_dict.get("y") is None else int(action_dict["y"]),
         )
     elif action_type_lower == "type" or action_type == "TypeAction":
         return TypeAction(text=str(action_dict["text"]))
@@ -381,14 +383,11 @@ def serialize_action(action: Action) -> Dict[str, Any]:
 
 
 def parse_reward(result: Any) -> float:
-    """Extract the reward from a grader result, or raise ValueError if it has none."""
-    if isinstance(result, list) and result:
-        result = result[0]
-    elif isinstance(result, dict) and "reward" in result:
-        result = result["reward"]
-    if not isinstance(result, numbers.Real) or not math.isfinite(result):
-        raise ValueError(f"The grader returned no finite reward: {result!r}")
-    return float(result)
+    """The reward `cb run` gives a grader result; raises if there is none."""
+    reward = reward_of(result)
+    if reward is None:
+        raise ValueError(f"The grader returned no reward: {result!r}")
+    return reward
 
 
 # --- Timeout Management ---
@@ -463,8 +462,14 @@ async def _reset_env(request: ResetRequest, task_dir: Path) -> ResetResponse:
         elif isinstance(task_cfg, dict) and "description" in task_cfg:
             instruction = task_cfg["description"]
 
-        # Store environment state
+        # Store environment state, unless a shutdown released the slot meanwhile:
+        # nothing would ever close an env stored without its slot.
         with env_lock:
+            if env_id not in active_envs:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Environment {env_id} was shut down during its reset",
+                )
             env_map[env_id] = EnvState(
                 env=env,
                 env_path=request.env_path,
@@ -491,6 +496,8 @@ async def _reset_env(request: ResetRequest, task_dir: Path) -> ResetResponse:
         _release_env(env_id)
         if env is not None and not stored:
             _close_env_soon(env)
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -593,6 +600,7 @@ async def health():
             available_envs=MAX_ENVS - len(active_envs),
             active_envs=len(active_envs),
             max_envs=MAX_ENVS,
+            pid=os.getpid(),
         )
 
 
